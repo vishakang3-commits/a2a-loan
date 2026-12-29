@@ -56,7 +56,7 @@ async def run_tests():
 
     base_url = "http://127.0.0.1:8000"
 
-    async with httpx.AsyncClient(timeout=20.0) as client:
+    async with httpx.AsyncClient(timeout=60.0) as client:
         # 1. Health check all 4 agents
         print("\n[Test 1] Health Check Across All 4 FastAPI A2A Agents...")
         for port in [8000, 8001, 8002, 8003]:
@@ -449,6 +449,77 @@ async def run_tests():
         finally:
             wf_mod.run_gemini_underwriting_analysis = orig_ai_fn
         print("  [PASS] AI Underwriting Guardrails verified (cannot downgrade REJECTED; escalates subtle signals).")
+
+        # 9. Image-only Scanned Bank Statement PDF (OCR + Vision) & Empty Cashflow Guardrail
+        print("\n[Test 9] Scanned Image-Only Bank PDF Arithmetic & Empty Cashflow Guardrail...")
+        import fitz
+
+        txt_stmt = make_qr_pdf([
+            "CITY UNION BANK LTD",
+            "ACCOUNT NO: CA-500101013990272",
+            "CUSTOMER DETAILS: PRECISION BIOMETRIC INDIA PRIVATE LIMITED",
+            "STATEMENT OF ACCOUNT from 01/11/2026 to 30/11/2026",
+            "02/11/2026 TO ONL UPI/DR/132235221444/SAI 50.00 7,965.85",
+            "02/11/2026 BY ONL UPI/CR/667244573752/GANESH 3,000.00 10,541.85",
+            "30/11/2026 BY ONL REVERSAL FOR JOURNAL 211.00 8,754.26",
+            "30/11/2026 TO ONL UPI/DR/633406185304/BISMILLA 108.00 7,729.26",
+            "TOTAL 22,088.59 21,802.00 7,729.26",
+        ])
+        # Rasterize into image-only PDF so pdfplumber/pypdf have zero embedded text layer
+        src_doc = fitz.open(stream=txt_stmt, filetype="pdf")
+        img_pdf = fitz.open()
+        for page in src_doc:
+            pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+            p_new = img_pdf.new_page(width=page.rect.width, height=page.rect.height)
+            p_new.insert_image(page.rect, stream=pix.tobytes("png"))
+        scanned_bank_pdf = img_pdf.tobytes()
+        src_doc.close()
+        img_pdf.close()
+
+        r_scan = await client.post(
+            "http://127.0.0.1:8003/api/analyze-statement-pdf",
+            files={"file": ("cub_nov_2026.pdf", scanned_bank_pdf, "application/pdf")},
+        )
+        assert r_scan.status_code == 200
+        d_scan = r_scan.json()
+        assert abs(d_scan["verified_bank_total_credits"] - 21802.00) < 1.0, f"Unexpected credits: {d_scan}"
+        assert abs(d_scan["verified_bank_total_debits"] - 22088.59) < 1.0, f"Unexpected debits: {d_scan}"
+        assert abs(d_scan["average_monthly_credits"] - 21802.00) < 1.0, f"Unexpected avg monthly credits: {d_scan}"
+        assert abs(d_scan["average_bank_balance"] - 7872.56) < 1.0, f"Unexpected avg balance: {d_scan}"
+        assert d_scan["operating_cash_flow"] == "NEGATIVE", f"Expected NEGATIVE cash flow, got {d_scan}"
+        assert abs(d_scan["net_cash_flow"] - (-286.59)) < 1.0
+        print(f"  [PASS] Image-only CUB PDF extracted cleanly -> CR Rs.{d_scan['verified_bank_total_credits']:,.2f}, DR Rs.{d_scan['verified_bank_total_debits']:,.2f}, Bal Rs.{d_scan['average_bank_balance']:,.2f}, CF={d_scan['operating_cash_flow']}")
+
+        # Case B: Blank PDF with 0 credits/debits must report UNAVAILABLE (never POSITIVE!)
+        blank_pdf = make_qr_pdf(["UNREADABLE BLANK DOCUMENT"])
+        r_blank = await client.post(
+            "http://127.0.0.1:8003/api/analyze-statement-pdf",
+            files={"file": ("blank.pdf", blank_pdf, "application/pdf")},
+        )
+        assert r_blank.status_code == 200
+        d_blank = r_blank.json()
+        assert d_blank["operating_cash_flow"] == "UNAVAILABLE", f"Empty statement must NOT be POSITIVE: {d_blank}"
+        print(f"  [PASS] Blank/unreadable statement cash flow guard verified -> {d_blank['operating_cash_flow']}")
+
+        # Case C: Tampered statement (white-out rectangle + overlaid FreeText + SB- Savings account for Pvt Ltd)
+        tamper_doc = fitz.open(stream=scanned_bank_pdf, filetype="pdf")
+        tp0 = tamper_doc[0]
+        tp0.draw_rect(fitz.Rect(140, 620, 460, 700), color=(1, 1, 1), fill=(1, 1, 1))
+        tp0.add_freetext_annot(fitz.Rect(145, 650, 450, 690), "CUSTOMER DETAILS: M/S PRECISION BIOMETRIC INDIA PRIVATE LIMITED .")
+        tamper_doc.set_metadata({"creator": "Microsoft Edge", "producer": "Skia/PDF"})
+        tampered_pdf = tamper_doc.tobytes()
+        tamper_doc.close()
+
+        r_tamper = await client.post(
+            "http://127.0.0.1:8003/api/analyze-statement-pdf",
+            files={"file": ("tampered_cub.pdf", tampered_pdf, "application/pdf")},
+        )
+        assert r_tamper.status_code == 200
+        d_tamper = r_tamper.json()
+        assert d_tamper["tampering_suspected"] is True
+        assert d_tamper["tampering_risk"] == "HIGH"
+        assert len(d_tamper["document_integrity_indicators"]) >= 2
+        print(f"  [PASS] Tampered Bank PDF detected -> Risk={d_tamper['tampering_risk']}: {d_tamper['document_integrity_indicators'][:2]}")
 
     print("\n" + "=" * 72)
     print("  [SUCCESS] ALL UPGRADED A2A VERIFICATION & SECURITY TESTS PASSED!")

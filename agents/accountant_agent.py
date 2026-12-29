@@ -134,20 +134,26 @@ async def process_accountant_task(task_id: str):
     total_credits = float(submitted_bank.get("verified_bank_total_credits", 0.0) or 0.0)
     total_debits = float(submitted_bank.get("verified_bank_total_debits", 0.0) or 0.0)
     non_rev = float(submitted_bank.get("non_revenue_credits", 0.0) or 0.0)
-    avg_monthly_credits = float(submitted_bank.get("average_monthly_credits", 0.0) or (round(total_credits / 12.0, 2) if total_credits > 0 else 0.0))
+    stmt_months = int(submitted_bank.get("statement_months", 1) or 1)
+    avg_monthly_credits = float(submitted_bank.get("average_monthly_credits", 0.0) or (round(total_credits / stmt_months, 2) if total_credits > 0 else 0.0))
     monthly_cf = submitted_bank.get("monthly_cash_flow") or {}
     avg_bal = float(submitted_bank.get("average_bank_balance", 0.0) or 0.0)
+    opening_bal = submitted_bank.get("opening_balance")
+    closing_bal = submitted_bank.get("closing_balance")
+    net_cash_flow = float(submitted_bank.get("net_cash_flow") if submitted_bank.get("net_cash_flow") is not None else round(total_credits - total_debits, 2))
     bounces = int(submitted_bank.get("inward_cheque_bounces", 0) or 0)
-    cash_flow = submitted_bank.get("operating_cash_flow", "POSITIVE")
+    cash_flow = submitted_bank.get("operating_cash_flow", "UNAVAILABLE")
     cpa_op = submitted_bank.get("cpa_opinion", "UNQUALIFIED_CLEAN")
     unusual_txs = list(submitted_bank.get("unusual_transactions") or [])
     doc_indicators = list(submitted_bank.get("document_integrity_indicators") or [])
+    tampering_suspected = bool(submitted_bank.get("tampering_suspected", False))
+    tampering_risk = str(submitted_bank.get("tampering_risk", "LOW")).upper()
 
-    if not doc_provided:
+    if not doc_provided or cash_flow == "UNAVAILABLE":
         ver_status = VerificationStatus.MANUAL_REVIEW.value
-    elif cash_flow == "NEGATIVE" and bounces >= 3:
+    elif tampering_risk == "HIGH" or (cash_flow == "NEGATIVE" and bounces >= 3):
         ver_status = VerificationStatus.FAILED.value
-    elif doc_indicators or unusual_txs or total_credits == 0.0:
+    elif tampering_suspected or doc_indicators or unusual_txs or (total_credits == 0.0 and total_debits == 0.0):
         ver_status = VerificationStatus.MANUAL_REVIEW.value
     else:
         ver_status = VerificationStatus.DOCUMENT_CHECKED.value
@@ -161,6 +167,10 @@ async def process_accountant_task(task_id: str):
         "tax_id_verified": tax_id,
         "cpa_firm": "Document-Based Bank PDF Analyzer (No Bank API Connected)",
         "audit_year": 2025,
+        "statement_months": stmt_months,
+        "opening_balance": opening_bal,
+        "closing_balance": closing_bal,
+        "net_cash_flow": net_cash_flow,
         "verified_bank_total_credits": total_credits,
         "verified_bank_total_debits": total_debits,
         "non_revenue_credits": non_rev,
@@ -173,10 +183,12 @@ async def process_accountant_task(task_id: str):
         "inward_cheque_bounces": bounces,
         "unusual_transactions": unusual_txs,
         "transactions_extracted_count": submitted_bank.get("transactions_extracted_count", 0),
+        "tampering_suspected": tampering_suspected,
+        "tampering_risk": tampering_risk,
         "document_integrity_indicators": doc_indicators,
         "solvency_confirmed": is_solvent,
         "bank_origin_authenticated": False,
-        "verification_method": "Borrower PDF Statement Analysis (No Live Banking/AA API)",
+        "verification_method": submitted_bank.get("extraction_method") or "Borrower PDF Statement Analysis (No Live Banking/AA API)",
         "verification_source": verification_source,
         "verification_status": ver_status,
         "authenticity_disclaimer": "PDF extraction does not verify bank-origin authenticity; all bank credits are not automatically business revenue.",

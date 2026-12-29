@@ -173,10 +173,10 @@ async def collect_artifacts_node(state: UnderwritingState) -> Dict[str, Any]:
             task_id = task_info["task_id"]
             poll_url = f"http://127.0.0.1:{'8001' if agent_name == 'TaxRecordsOffice' else '8002' if agent_name == 'CompanyRegistry' else '8003'}/a2a/tasks/{task_id}"
 
-            # Poll until task finishes
+            # Poll up to 30s until task finishes (allows external APIs, OCR, and Gemini Vision to complete)
             final_task = None
-            for _ in range(12):
-                await asyncio.sleep(0.15)
+            for _ in range(120):
+                await asyncio.sleep(0.25)
                 try:
                     r = await client.get(poll_url)
                     if r.status_code == 200:
@@ -590,29 +590,43 @@ async def consistency_agent_node(state: UnderwritingState) -> Dict[str, Any]:
         bounces = cpa_art.get("inward_cheque_bounces", 0)
         bank_doc_indicators = cpa_art.get("document_integrity_indicators") or []
 
-        if cpa_cashflow == "NEGATIVE" or bounces >= 3:
+        if cpa_cashflow == "UNAVAILABLE":
+            base_risk += 30.0
+            mismatches.append({
+                "severity": "HIGH",
+                "category": "BANK_DOCUMENT_ANOMALIES",
+                "field": "stated_operating_cashflow",
+                "claimed_value": applicant.get("stated_operating_cashflow", "POSITIVE"),
+                "verified_fact": "Bank Cash Flow: UNAVAILABLE (0 transactions / ₹0 extracted)",
+                "explanation": "Bank statement cash flow could not be verified because zero credits, debits, and transactions were extracted.",
+                "policy_code": "POL-CPA-03"
+            })
+        elif cpa_cashflow == "NEGATIVE" or bounces >= 3:
             policies = policy_store.search_applicable_policy("Cash flow solvency audit opinion", limit=1)
             policy_citations.extend(policies)
             base_risk += 35.0
             bounce_msg = f" ({bounces} inward cheque bounces)" if bounces > 0 else ""
+            net_cf = cpa_art.get("net_cash_flow")
+            net_msg = f" (Net: ₹{net_cf:,.2f})" if net_cf is not None else ""
             mismatches.append({
                 "severity": "HIGH",
                 "category": "SOLVENCY_CASHFLOW_MISMATCH",
                 "field": "stated_operating_cashflow",
                 "claimed_value": applicant.get("stated_operating_cashflow", "POSITIVE"),
-                "verified_fact": f"Bank Cash Flow: {cpa_cashflow}{bounce_msg} | Assessment: {opinion}",
-                "explanation": f"Bank statement analysis shows negative operating cash flow{bounce_msg}, contradicting claimed positive operating liquidity.",
+                "verified_fact": f"Bank Cash Flow: {cpa_cashflow}{net_msg}{bounce_msg} | Assessment: {opinion}",
+                "explanation": f"Bank statement analysis shows negative operating cash flow{net_msg}{bounce_msg}, contradicting claimed positive operating liquidity.",
                 "policy_code": policies[0]["policy_code"] if policies else "POL-CPA-03"
             })
         if bank_doc_indicators:
-            base_risk += 15.0
+            is_high_tamper = bool(cpa_art.get("tampering_risk") == "HIGH" or cpa_art.get("tampering_suspected"))
+            base_risk += 55.0 if is_high_tamper else 15.0
             mismatches.append({
-                "severity": "MEDIUM",
+                "severity": "CRITICAL" if is_high_tamper else "MEDIUM",
                 "category": "BANK_DOCUMENT_ANOMALIES",
                 "field": "bank_statement_forensics",
                 "claimed_value": "Consistent unedited bank statement PDF",
-                "verified_fact": "; ".join(bank_doc_indicators[:3]),
-                "explanation": f"Bank statement PDF inspection flagged document anomalies: {'; '.join(bank_doc_indicators[:3])}.",
+                "verified_fact": "; ".join(bank_doc_indicators[:4]),
+                "explanation": f"Bank statement inspection detected {'HIGH-RISK tampering/forgery indicators' if is_high_tamper else 'document anomalies'}: {'; '.join(bank_doc_indicators[:4])}.",
                 "policy_code": "POL-CPA-03"
             })
 
@@ -681,7 +695,7 @@ async def consistency_agent_node(state: UnderwritingState) -> Dict[str, Any]:
 
     verification_layers = {
         "document_integrity": {
-            "status": "FAILED" if (hmac_failures or any(m["category"] == "QR_TAMPERING_OR_UNTRUSTED_DOMAIN" for m in mismatches)) else ("MANUAL_REVIEW" if any(m["category"] in ("DOCUMENT_TAMPERING_INDICATORS", "BANK_DOCUMENT_ANOMALIES") for m in mismatches) else "DOCUMENT_CHECKED"),
+            "status": "FAILED" if (hmac_failures or cpa_art.get("tampering_risk") == "HIGH" or any(m["category"] == "QR_TAMPERING_OR_UNTRUSTED_DOMAIN" for m in mismatches)) else ("MANUAL_REVIEW" if any(m["category"] in ("DOCUMENT_TAMPERING_INDICATORS", "BANK_DOCUMENT_ANOMALIES") for m in mismatches) else "DOCUMENT_CHECKED"),
             "hmac_verified": not bool(hmac_failures),
             "msme_qr_status": reg_art.get("qr_certificate_match", "NO_QR_FOUND"),
             "tampering_indicators_count": len(reg_art.get("tampering_indicators") or []) + len(cpa_art.get("document_integrity_indicators") or []),

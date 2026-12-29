@@ -11,7 +11,7 @@ to borrower-submitted document verification without crashing.
 import os
 import re
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 import httpx
 from dotenv import load_dotenv
 from common.ai_underwriter import get_gemini_status, _GEMINI_PLACEHOLDERS
@@ -129,6 +129,8 @@ async def verify_udyam_via_surepass(udyam_number: str) -> Dict[str, Any]:
     load_dotenv(override=True)
     token = _clean_secret("SUREPASS_API_TOKEN")
     base_url = os.getenv("SUREPASS_BASE_URL", "https://kyc-api.surepass.io").strip().rstrip("/")
+    if base_url and not base_url.startswith(("http://", "https://")):
+        base_url = f"https://{base_url}"
 
     if not token:
         return {
@@ -220,11 +222,11 @@ async def verify_udyam_via_surepass(udyam_number: str) -> Dict[str, Any]:
         }
 
 
-async def _get_sandbox_access_token(base_url: str, api_key: str, api_secret: str) -> Optional[str]:
+async def _get_sandbox_access_token(base_url: str, api_key: str, api_secret: str) -> Tuple[Optional[str], Optional[str]]:
     """Authenticates with Sandbox.co.in `/authenticate` and caches the JWT briefly."""
     now = time.time()
     if _SANDBOX_TOKEN_CACHE["token"] and now < _SANDBOX_TOKEN_CACHE["expires_at"]:
-        return _SANDBOX_TOKEN_CACHE["token"]
+        return _SANDBOX_TOKEN_CACHE["token"], None
 
     auth_url = f"{base_url}/authenticate"
     headers = {
@@ -241,8 +243,13 @@ async def _get_sandbox_access_token(base_url: str, api_key: str, api_secret: str
             if token:
                 _SANDBOX_TOKEN_CACHE["token"] = token
                 _SANDBOX_TOKEN_CACHE["expires_at"] = now + 1800  # 30 mins cache
-                return token
-    return None
+                return token, None
+        try:
+            err_body = resp.json()
+            err_msg = err_body.get("message") or err_body.get("detail") or f"HTTP {resp.status_code}"
+        except Exception:
+            err_msg = f"HTTP {resp.status_code}"
+        return None, f"Sandbox.co.in auth failed (HTTP {resp.status_code}): {err_msg}"
 
 
 async def verify_gstin_via_sandbox(gstin: str) -> Dict[str, Any]:
@@ -267,7 +274,9 @@ async def verify_gstin_via_sandbox(gstin: str) -> Dict[str, Any]:
     api_key = _clean_secret("SANDBOX_API_KEY")
     api_secret = _clean_secret("SANDBOX_API_SECRET")
     configured_base_url = os.getenv("SANDBOX_BASE_URL", "https://test-api.sandbox.co.in").strip().rstrip("/")
-    base_url = configured_base_url
+    if configured_base_url and not configured_base_url.startswith(("http://", "https://")):
+        configured_base_url = f"https://{configured_base_url}"
+    base_url = configured_base_url or "https://test-api.sandbox.co.in"
     if api_key.startswith("key_live_") and "test-api.sandbox.co.in" in base_url:
         base_url = "https://api.sandbox.co.in"
 
@@ -289,14 +298,14 @@ async def verify_gstin_via_sandbox(gstin: str) -> Dict[str, Any]:
         }
 
     try:
-        access_token = await _get_sandbox_access_token(base_url, api_key, api_secret)
+        access_token, auth_err = await _get_sandbox_access_token(base_url, api_key, api_secret)
         if not access_token:
             return {
                 "live_verified": False,
                 "api_configured": True,
                 "verification_status": "UNAVAILABLE",
                 "source": "SANDBOX_AUTH_FAILED",
-                "error": "Failed to authenticate with Sandbox.co.in API",
+                "error": auth_err or "Failed to authenticate with Sandbox.co.in API",
                 "gstr1_gstr3b_verified": False,
                 "turnover_verified": False,
             }

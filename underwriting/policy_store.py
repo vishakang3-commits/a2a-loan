@@ -10,7 +10,7 @@ from typing import List, Dict, Any
 import hashlib
 import json
 
-from common.ai_underwriter import embed_text_gemini
+from common.ai_underwriter import embed_text_gemini, embed_texts_gemini_batch, is_gemini_configured
 
 COLLECTION_NAME = "underwriting_credit_policies"
 
@@ -68,7 +68,9 @@ class UnderwritingPolicyStore:
         self.client = QdrantClient(":memory:")
         self.embedding_mode = "LOCAL_HASH"
         self.vector_dim = 16
-        self._init_collection()
+        self._gemini_attempted = False
+        # Fast offline initialization so Port 8000 binds immediately without network stalls
+        self._init_collection(try_gemini=False)
 
     def _embed(self, text: str) -> List[float]:
         if self.embedding_mode == "GEMINI":
@@ -77,10 +79,10 @@ class UnderwritingPolicyStore:
                 return vec
         return _simple_text_embedding(text, self.vector_dim)
 
-    def _init_collection(self):
+    def _init_collection(self, try_gemini: bool = True):
         policy_texts = [f"{p['title']} {p['description']} {p['risk_category']}" for p in POLICIES]
-        gemini_vecs = [embed_text_gemini(t) for t in policy_texts]
-        if all(v is not None and len(v) > 0 for v in gemini_vecs):
+        gemini_vecs = embed_texts_gemini_batch(policy_texts) if try_gemini else None
+        if try_gemini and gemini_vecs and len(gemini_vecs) == len(policy_texts):
             self.embedding_mode = "GEMINI"
             self.vector_dim = len(gemini_vecs[0])
             vectors = gemini_vecs
@@ -108,9 +110,13 @@ class UnderwritingPolicyStore:
 
     def refresh_embeddings(self):
         """Re-indexes policies (e.g., after GEMINI_API_KEY is added at runtime)."""
-        self._init_collection()
+        self._gemini_attempted = True
+        self._init_collection(try_gemini=True)
 
     def search_applicable_policy(self, query: str, limit: int = 2) -> List[Dict[str, Any]]:
+        if not self._gemini_attempted and is_gemini_configured():
+            self._gemini_attempted = True
+            self._init_collection(try_gemini=True)
         query_vector = self._embed(query)
         results = self.client.query_points(
             collection_name=COLLECTION_NAME,

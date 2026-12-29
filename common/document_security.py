@@ -8,7 +8,9 @@ Never claims PDF metadata, formatting, or QR decoding alone proves document auth
 
 import io
 import json
+import os
 import re
+import shutil
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
@@ -16,7 +18,11 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 from PIL import Image
 
-from common.ai_underwriter import extract_missing_document_fields_with_gemini
+from common.ai_underwriter import (
+    extract_bank_statement_with_gemini_vision,
+    extract_missing_document_fields_with_gemini,
+    inspect_bank_statement_visual_tampering_with_gemini,
+)
 from common.document_parser import (
     _clean_entity_name,
     _extract_labeled_value,
@@ -54,6 +60,14 @@ SUSPICIOUS_PDF_EDITORS = (
     "coreldraw",
     "acrobat pro",
     "camscanner",
+    "photoshop",
+    "ms paint",
+    "microsoft word",
+    "libreoffice",
+    "pdf-xchange",
+    "dochub",
+    "lumin",
+    "pdfsam",
 )
 
 UDYAM_REGEX = re.compile(r"^UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}$")
@@ -112,6 +126,9 @@ def inspect_pdf_forensics(content_bytes: bytes, filename: str = "") -> Dict[str,
         total_images = 0
         blank_pages = 0
         overlay_anomalies = 0
+        annotation_count = 0
+        whiteout_rect_count = 0
+        mixed_raster_text_pages = 0
         font_names = set()
 
         for p_idx in range(page_count):
@@ -121,6 +138,32 @@ def inspect_pdf_forensics(content_bytes: bytes, filename: str = "") -> Dict[str,
             txt = (page.get_text("text") or "").strip()
             if not txt and len(imgs) == 0:
                 blank_pages += 1
+
+            # Check PDF editor annotations (FreeText, Square, Redact, Stamp, Ink)
+            try:
+                annots = list(page.annots() or [])
+                for an in annots:
+                    atype = (an.type[1] if an.type and len(an.type) > 1 else "").lower()
+                    if atype in ("freetext", "square", "redact", "stamp", "ink", "polygon", "line"):
+                        annotation_count += 1
+            except Exception:
+                pass
+
+            # Check opaque white vector rectangles covering raster images / existing text (whiteout edits)
+            try:
+                if len(imgs) >= 1:
+                    for drw in page.get_drawings() or []:
+                        fill = drw.get("fill")
+                        rect = drw.get("rect")
+                        if fill and rect and len(fill) >= 3:
+                            if fill[0] >= 0.94 and fill[1] >= 0.94 and fill[2] >= 0.94:
+                                if rect.width >= 35 and rect.height >= 8 and rect.width < page.rect.width * 0.9:
+                                    whiteout_rect_count += 1
+                    # Sparse overlaid text typed on top of a scanned/raster image page
+                    if 0 < len(txt) < 1200:
+                        mixed_raster_text_pages += 1
+            except Exception:
+                pass
 
             # Check font diversity & potential bounding-box text overlaps
             try:
@@ -190,6 +233,19 @@ def inspect_pdf_forensics(content_bytes: bytes, filename: str = "") -> Dict[str,
         if len(font_names) > 10:
             indicators.append(f"Abnormally high number of distinct fonts ({len(font_names)}) detected")
 
+        # 6. Incremental PDF saves (multiple %%EOF markers or /Prev revisions)
+        eof_count = content_bytes.count(b"%%EOF")
+        if eof_count > 1:
+            indicators.append(f"PDF contains {eof_count} incremental save revisions (edited and re-saved after creation)")
+
+        # 7. Editor overlay annotations or whiteout rectangles
+        if annotation_count > 0:
+            indicators.append(f"Detected {annotation_count} PDF overlay annotation(s) (FreeText/Square/Redact)")
+        if whiteout_rect_count > 0:
+            indicators.append(f"Detected {whiteout_rect_count} opaque white cover rectangle(s) over scanned page content")
+        if mixed_raster_text_pages > 0:
+            indicators.append("Detected sparse vector text typed over rasterized page image (typical white-out text overlay)")
+
     except Exception as exc:
         indicators.append(f"PDF structure inspection warning: {str(exc)}")
 
@@ -211,6 +267,11 @@ def _ocr_image_pil(pil_img: Image.Image) -> str:
     """Runs Tesseract OCR cleanly if the local Tesseract binary is available; returns '' otherwise."""
     try:
         import pytesseract
+
+        if not shutil.which("tesseract"):
+            win_tess = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+            if os.path.exists(win_tess):
+                pytesseract.pytesseract.tesseract_cmd = win_tess
         return (pytesseract.image_to_string(pil_img) or "").strip()
     except Exception:
         return ""
@@ -485,19 +546,65 @@ def _parse_month_key(date_str: str) -> str:
     return "UNKNOWN"
 
 
+def _parse_statement_period_months(text: str) -> Optional[int]:
+    """Detects statement date span like 'FROM 01/11/2026 TO 30/11/2026' -> month count."""
+    m = re.search(
+        r"FROM\s+(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}[/-]\d{2}[/-]\d{2})\s+TO\s+(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}[/-]\d{2}[/-]\d{2})",
+        text or "",
+        re.IGNORECASE,
+    )
+    if not m:
+        return None
+    d1 = _parse_flexible_date(m.group(1))
+    d2 = _parse_flexible_date(m.group(2))
+    if not d1 or not d2 or d2 < d1:
+        return None
+    months = (d2.year - d1.year) * 12 + (d2.month - d1.month) + 1
+    return max(1, months)
+
+
+def _parse_statement_footer_totals(text: str) -> Dict[str, Optional[float]]:
+    """Extracts bank statement TOTAL summary row (Debits, Credits, Closing Balance)."""
+    for line in reversed((text or "").splitlines()):
+        stripped = line.strip()
+        if re.match(r"^(?:GRAND\s*)?TOTAL\b", stripped, re.IGNORECASE):
+            amts = [
+                parse_currency_amount(a)
+                for a in re.findall(r"(?:₹|RS\.?\s*)?([\d,]+\.\d{2})", stripped)
+            ]
+            if len(amts) >= 3:
+                return {"debits": amts[0], "credits": amts[1], "closing_balance": amts[2]}
+            if len(amts) == 2:
+                return {"debits": amts[0], "credits": amts[1], "closing_balance": None}
+    return {"debits": None, "credits": None, "closing_balance": None}
+
+
 def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict[str, Any]:
     """
-    Document-based bank statement analyzer using pdfplumber tables + PyMuPDF forensics.
+    Document-based bank statement analyzer using pdfplumber tables + PyMuPDF/Tesseract OCR
+    + Gemini Multimodal Vision fallback + PDF forensics.
     Extracts transactions, monthly credits/debits, average monthly credits, average balance,
     cheque bounces, unusual transactions, non-revenue inflows, and PDF integrity indicators.
     Never claims bank-origin authenticity from PDF extraction alone.
     """
-    is_pdf = (filename or "").lower().endswith(".pdf") or content_bytes.startswith(b"%PDF")
+    fn_lower = (filename or "").lower()
+    is_image = fn_lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff")) or content_bytes.startswith((b"\x89PNG", b"\xff\xd8\xff"))
+    is_pdf = fn_lower.endswith(".pdf") or content_bytes.startswith(b"%PDF")
     forensics = inspect_pdf_forensics(content_bytes, filename)
     text_pages: List[str] = []
     structured_transactions: List[Dict[str, Any]] = []
+    ocr_used = False
 
-    if is_pdf:
+    if is_image:
+        try:
+            pil_img = Image.open(io.BytesIO(content_bytes))
+            ocr_txt = _ocr_image_pil(pil_img)
+            if ocr_txt:
+                text_pages.append(ocr_txt)
+                ocr_used = True
+        except Exception:
+            pass
+    elif is_pdf:
         try:
             import pdfplumber
 
@@ -518,10 +625,33 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
             pass
 
     full_text = "\n".join(text_pages) if text_pages else extract_text_from_file_bytes(content_bytes, filename)
+    date_pat = re.compile(r"\b(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}[/-]\d{2}[/-]\d{2})\b")
+
+    # OCR Fallback: when pdfplumber/pypdf yield no readable text or no transaction dates on a scanned PDF
+    if is_pdf and (not full_text.strip() or not date_pat.search(full_text)):
+        try:
+            import fitz
+
+            doc = fitz.open(stream=content_bytes, filetype="pdf")
+            ocr_pages: List[str] = []
+            for p in doc:
+                pix = p.get_pixmap(matrix=fitz.Matrix(2.5, 2.5))
+                pil_p = Image.open(io.BytesIO(pix.tobytes("png")))
+                ocr_t = _ocr_image_pil(pil_p)
+                if ocr_t:
+                    ocr_pages.append(ocr_t)
+            doc.close()
+            if ocr_pages:
+                full_text = "\n".join(ocr_pages)
+                ocr_used = True
+        except Exception:
+            pass
+
     base_parsed = parse_bank_document(full_text)
+    footer_totals = _parse_statement_footer_totals(full_text)
+    explicit_period_months = _parse_statement_period_months(full_text)
 
     # Extract transaction-level details line by line
-    date_pat = re.compile(r"\b(\d{2}[/-]\d{2}[/-]\d{2,4}|\d{4}[/-]\d{2}[/-]\d{2})\b")
     tx_list: List[Dict[str, Any]] = []
     monthly_totals: Dict[str, Dict[str, float]] = {}
     running_balances: List[float] = []
@@ -529,7 +659,7 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
     non_revenue_total = 0.0
     bounce_count = int(base_parsed.get("inward_cheque_bounces", 0) or 0)
 
-    non_rev_kw = ("LOAN", "DISBURSEMENT", "SELF TRANSFER", "INTERNAL TRANSFER", "CAPITAL INFUSION", "OD LIMIT", "CC LIMIT", "TERM LOAN", "INTER-ACCOUNT", "DIRECTOR LOAN")
+    non_rev_kw = ("LOAN", "DISBURSEMENT", "REVERSAL", "SELF TRANSFER", "INTERNAL TRANSFER", "CAPITAL INFUSION", "OD LIMIT", "CC LIMIT", "TERM LOAN", "INTER-ACCOUNT", "DIRECTOR LOAN")
     bounce_kw = ("CHEQUE RETURN", "CHQ RETURN", "ECS RETURN", "NACH RETURN", "INSUFFICIENT FUNDS", "BOUNCE CHARGES")
 
     for line in full_text.splitlines():
@@ -539,6 +669,8 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
         date_str = dm.group(1)
         month_key = _parse_month_key(date_str)
         line_u = line.upper()
+        if "STATEMENT OF ACCOUNT" in line_u or "STATEMENT DATE" in line_u:
+            continue
         line_no_date = date_pat.sub(" ", line_u)
         amt_strs = re.findall(r"(?:₹|RS\.?\s*)?([\d,]+\.\d{2}|\d{1,3}(?:,\d{2,3})+)", line_no_date)
         if not amt_strs:
@@ -554,8 +686,8 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
         if bal_amt is not None:
             running_balances.append(bal_amt)
 
-        is_dr = bool(re.search(r"\b(?:DR|DEBIT|WITHDRAWAL|PAID|EMI|CHARGES)\b", line_u)) and not bool(re.search(r"\b(?:CR|CREDIT)\b", line_u))
-        is_cr = bool(re.search(r"\b(?:CR|CREDIT|DEPOSIT|NEFT|RTGS|IMPS|UPI|DISBURSEMENT)\b", line_u)) and not is_dr
+        is_dr = bool(re.search(r"\b(?:DR|DEBIT|WITHDRAWAL|PAID|EMI|CHARGES)\b|^TO\s+ONL|\bTO\s+(?:ONL|CLG|TRF|CASH)\b|/DR/", line_u)) and not bool(re.search(r"\b(?:CR|CREDIT)\b|/CR/|\bBY\s+(?:ONL|CLG|TRF|CASH)\b", line_u))
+        is_cr = bool(re.search(r"\b(?:CR|CREDIT|DEPOSIT|REVERSAL|NEFT|RTGS|IMPS|UPI|DISBURSEMENT)\b|^BY\s+ONL|\bBY\s+(?:ONL|CLG|TRF|CASH)\b|/CR/", line_u)) and not is_dr
 
         credit_val = tx_amt if is_cr else 0.0
         debit_val = tx_amt if is_dr else 0.0
@@ -577,7 +709,7 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
 
         if credit_val > 0 and any(k in line_u for k in non_rev_kw):
             non_revenue_total += credit_val
-            unusual_transactions.append({"date": date_str, "amount": credit_val, "reason": "Non-revenue loan/transfer inflow", "description": desc})
+            unusual_transactions.append({"date": date_str, "amount": credit_val, "reason": "Non-revenue / reversal / loan inflow", "description": desc})
         elif tx_amt >= 100000 and tx_amt % 50000 == 0 and any(k in line_u for k in ("CASH", "ROUND", "SUSP", "SELF")):
             unusual_transactions.append({"date": date_str, "amount": tx_amt, "reason": "Large round-figure / cash/self transfer", "description": desc})
 
@@ -587,26 +719,84 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
     tx_sum_credits = round(sum(t["credit"] for t in tx_list), 2)
     tx_sum_debits = round(sum(t["debit"] for t in tx_list), 2)
 
-    total_credits = float(base_parsed.get("verified_bank_total_credits") or 0.0) or tx_sum_credits
-    total_debits = float(base_parsed.get("verified_bank_total_debits") or 0.0) or tx_sum_debits
+    total_credits = float(footer_totals["credits"] or base_parsed.get("verified_bank_total_credits") or 0.0) or tx_sum_credits
+    total_debits = float(footer_totals["debits"] or base_parsed.get("verified_bank_total_debits") or 0.0) or tx_sum_debits
 
-    # Hybrid AI Fallback: only invoke Gemini if regex/pdfplumber missed key bank statement fields
+    opening_balance: Optional[float] = None
+    closing_balance: Optional[float] = footer_totals.get("closing_balance")
+    if tx_list and tx_list[0].get("balance") is not None:
+        opening_balance = round(tx_list[0]["balance"] + tx_list[0]["debit"] - tx_list[0]["credit"], 2)
+    if closing_balance is None and tx_list and tx_list[-1].get("balance") is not None:
+        closing_balance = tx_list[-1]["balance"]
+
+    # Multimodal Gemini Vision extraction for scanned/image-only PDFs or when OCR/regex missed key fields
+    ai_bank_used = False
+    vision_tx_count = 0
+    if (is_pdf or is_image) and (not tx_list or (total_credits == 0.0 and total_debits == 0.0) or not base_parsed.get("account_number") or not base_parsed.get("account_holder_name")):
+        vision_res = extract_bank_statement_with_gemini_vision(content_bytes, filename)
+        if vision_res:
+            ai_bank_used = True
+            if vision_res.get("bank_name") and base_parsed.get("bank_name") in ("", "Commercial Bank"):
+                base_parsed["bank_name"] = str(vision_res["bank_name"]).strip()
+            if vision_res.get("account_number") and not base_parsed.get("account_number"):
+                base_parsed["account_number"] = str(vision_res["account_number"]).strip().upper()
+            if vision_res.get("account_holder_name") and not base_parsed.get("account_holder_name"):
+                base_parsed["account_holder_name"] = _clean_entity_name(str(vision_res["account_holder_name"]).strip())
+            try:
+                v_cred = float(str(vision_res.get("verified_bank_total_credits") or 0).replace(",", ""))
+                v_deb = float(str(vision_res.get("verified_bank_total_debits") or 0).replace(",", ""))
+                # Prefer exact printed footer TOTAL if OCR parsed it; use Vision when missing or 0
+                if not footer_totals["credits"] and (total_credits == 0.0 or not tx_list) and v_cred > 0:
+                    total_credits = v_cred
+                if not footer_totals["debits"] and (total_debits == 0.0 or not tx_list) and v_deb > 0:
+                    total_debits = v_deb
+            except Exception:
+                pass
+            try:
+                v_nonrev = float(str(vision_res.get("non_revenue_credits") or 0).replace(",", ""))
+                if v_nonrev > non_revenue_total:
+                    non_revenue_total = v_nonrev
+            except Exception:
+                pass
+            try:
+                if opening_balance is None and vision_res.get("opening_balance") is not None:
+                    opening_balance = float(str(vision_res["opening_balance"]).replace(",", ""))
+                if closing_balance is None and vision_res.get("closing_balance") is not None:
+                    closing_balance = float(str(vision_res["closing_balance"]).replace(",", ""))
+                if not base_parsed.get("average_bank_balance") and vision_res.get("average_bank_balance") is not None:
+                    base_parsed["average_bank_balance"] = float(str(vision_res["average_bank_balance"]).replace(",", ""))
+            except Exception:
+                pass
+            try:
+                v_months = int(vision_res.get("months_covered") or 0)
+                if v_months > 0 and explicit_period_months is None:
+                    explicit_period_months = v_months
+            except Exception:
+                pass
+            try:
+                vision_tx_count = int(vision_res.get("transactions_extracted_count") or 0)
+                v_bounces = int(vision_res.get("inward_cheque_bounces") or 0)
+                if v_bounces > bounce_count:
+                    bounce_count = v_bounces
+            except Exception:
+                pass
+
+    # Secondary text-based Gemini fallback for non-PDF text files with missing fields
     bank_missing = []
     if not base_parsed.get("account_number"):
         bank_missing.append("account_number")
     if not base_parsed.get("account_holder_name"):
         bank_missing.append("account_holder_name")
-    if total_credits == 0.0:
+    if total_credits == 0.0 and total_debits == 0.0:
         bank_missing.append("verified_bank_total_credits")
-    ai_bank_used = False
-    if bank_missing and full_text.strip():
+    if bank_missing and full_text.strip() and not ai_bank_used:
         ai_bf = extract_missing_document_fields_with_gemini(full_text, "bank_statement", bank_missing)
         if ai_bf:
             ai_bank_used = True
             if not base_parsed.get("account_number") and ai_bf.get("account_number"):
                 base_parsed["account_number"] = str(ai_bf["account_number"]).strip().upper()
             if not base_parsed.get("account_holder_name") and ai_bf.get("account_holder_name"):
-                base_parsed["account_holder_name"] = str(ai_bf["account_holder_name"]).strip()
+                base_parsed["account_holder_name"] = _clean_entity_name(str(ai_bf["account_holder_name"]).strip())
             if not base_parsed.get("bank_name") and ai_bf.get("bank_name"):
                 base_parsed["bank_name"] = str(ai_bf["bank_name"]).strip()
             if total_credits == 0.0 and ai_bf.get("verified_bank_total_credits"):
@@ -619,36 +809,125 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
                     total_debits = float(str(ai_bf["verified_bank_total_debits"]).replace(",", ""))
                 except Exception:
                     pass
+
     non_revenue_credits = round(max(float(base_parsed.get("non_revenue_credits") or 0.0), non_revenue_total), 2)
     if total_credits > 0:
         non_revenue_credits = min(non_revenue_credits, total_credits)
 
-    month_count = max(len(monthly_totals), 1 if tx_list else 12)
+    month_count = explicit_period_months or (len(monthly_totals) if monthly_totals else 1)
     avg_monthly_credits = round(total_credits / month_count, 2) if total_credits > 0 else 0.0
-    avg_balance = float(base_parsed.get("average_bank_balance") or 0.0)
-    if avg_balance == 0.0 and running_balances:
-        avg_balance = round(sum(running_balances) / len(running_balances), 2)
 
-    # Check numeric/formatting anomalies (e.g., negative balances, summary vs row sum mismatch)
+    avg_balance = float(base_parsed.get("average_bank_balance") or 0.0)
+    if opening_balance is not None and closing_balance is not None and (avg_balance == 0.0 or avg_balance == closing_balance):
+        avg_balance = round((opening_balance + closing_balance) / 2.0, 2)
+    elif avg_balance == 0.0 and running_balances:
+        avg_balance = round(sum(running_balances) / len(running_balances), 2)
+    elif avg_balance == 0.0 and closing_balance is not None:
+        avg_balance = round(closing_balance, 2)
+
+    tx_count = max(len(tx_list), len(structured_transactions), vision_tx_count)
+    net_cash_flow = round(total_credits - total_debits, 2)
+
+    # Guard against false POSITIVE on unreadable / empty statements
+    if total_credits == 0.0 and total_debits == 0.0 and tx_count == 0:
+        operating_cash_flow = "UNAVAILABLE"
+        cpa_opinion = "UNVERIFIED_STATEMENT_UNREADABLE"
+    elif net_cash_flow < 0 or bounce_count >= 3:
+        operating_cash_flow = "NEGATIVE"
+        cpa_opinion = "ADVERSE_DISCREPANCY_DETECTED"
+    else:
+        cf_base = base_parsed.get("operating_cash_flow", "POSITIVE")
+        operating_cash_flow = "POSITIVE" if cf_base in ("UNAVAILABLE", "") and total_credits > 0 else cf_base
+        cpa_opinion = "ADVERSE_DISCREPANCY_DETECTED" if operating_cash_flow == "NEGATIVE" else base_parsed.get("cpa_opinion", "UNQUALIFIED_CLEAN")
+
+    # Check numeric/formatting anomalies (e.g., summary vs row sum mismatch, unreadable PDF)
     doc_indicators = list(forensics.get("tampering_indicators", []))
-    if total_credits > 0 and tx_sum_credits > 0 and abs(total_credits - tx_sum_credits) > max(1000.0, total_credits * 0.2):
+    visual_tamper_flagged = False
+    if total_credits > 0 and tx_sum_credits > 0 and not ocr_used and abs(total_credits - tx_sum_credits) > max(1000.0, total_credits * 0.2):
         doc_indicators.append(
             f"Summary total credits (₹{int(total_credits):,}) differ significantly from summed transaction rows (₹{int(tx_sum_credits):,})"
         )
     if not base_parsed.get("account_number"):
         doc_indicators.append("Bank account number missing or unreadable in statement PDF")
-    if total_credits == 0.0 and not tx_list:
+    if total_credits == 0.0 and total_debits == 0.0 and tx_count == 0:
         doc_indicators.append("No credits or transaction rows could be extracted from uploaded statement")
 
+    # Corporate vs Savings (SB-) account type contradiction check
     acc_str = base_parsed.get("account_number") or "NOT_PROVIDED"
+    holder_upper = (base_parsed.get("account_holder_name") or "").upper()
+    corp_markers = ("PRIVATE LIMITED", "PVT LTD", "PVT. LTD", "LLP", "LIMITED", "CORP")
+    if acc_str.upper().startswith("SB-") and any(cm in holder_upper for cm in corp_markers):
+        doc_indicators.append(
+            f"Entity-Account mismatch: Savings Bank account ({acc_str}) claimed under corporate entity '{base_parsed.get('account_holder_name')}'"
+        )
+        visual_tamper_flagged = True
+
+    # OpenCV header-vs-body sharpness differential check for flattened edited scanned statements
+    if is_pdf and (ocr_used or forensics.get("embedded_image_count", 0) > 0):
+        try:
+            import cv2
+            import fitz
+
+            doc_cv = fitz.open(stream=content_bytes, filetype="pdf")
+            if doc_cv.page_count > 0:
+                pix0 = doc_cv[0].get_pixmap(matrix=fitz.Matrix(2.0, 2.0))
+                arr = np.array(Image.open(io.BytesIO(pix0.tobytes("png"))).convert("L"))
+                h_img, _w_img = arr.shape
+                hdr_band = arr[int(h_img * 0.12):int(h_img * 0.34), :]
+                body_band = arr[int(h_img * 0.40):int(h_img * 0.85), :]
+                if hdr_band.size > 0 and body_band.size > 0:
+                    hdr_lap = float(cv2.Laplacian(hdr_band, cv2.CV_64F).var())
+                    body_lap = float(cv2.Laplacian(body_band, cv2.CV_64F).var())
+                    # Flag only extreme sharpness disparity (sharp crisp overlay pasted onto softer scanned body)
+                    if body_lap > 15.0 and hdr_lap > body_lap * 2.8:
+                        doc_indicators.append(
+                            f"Visual sharpness disparity between Customer Details header and scanned transaction body (laplacian {hdr_lap:.0f} vs {body_lap:.0f})"
+                        )
+                        visual_tamper_flagged = True
+            doc_cv.close()
+        except Exception:
+            pass
+
+    # Gemini Vision visual tampering audit for scanned/image-based statements
+    if (is_pdf or is_image) and (ocr_used or is_image or forensics.get("embedded_image_count", 0) > 0):
+        v_tamper = inspect_bank_statement_visual_tampering_with_gemini(content_bytes, filename)
+        if v_tamper.get("tampered_suspected"):
+            visual_tamper_flagged = True
+            for anom in v_tamper.get("visual_anomalies", []):
+                msg = f"Visual Forensics: {anom}"
+                if msg not in doc_indicators:
+                    doc_indicators.append(msg)
+
+    tampering_suspected = bool(
+        visual_tamper_flagged
+        or forensics.get("tampering_risk") == "HIGH"
+        or len(forensics.get("tampering_indicators", [])) >= 1
+    )
+    tampering_risk = (
+        "HIGH"
+        if (visual_tamper_flagged or forensics.get("tampering_risk") == "HIGH" or len(doc_indicators) >= 2)
+        else ("MEDIUM" if doc_indicators else "LOW")
+    )
+
     masked_acc = "NOT_PROVIDED" if acc_str == "NOT_PROVIDED" else (f"XXXX-{acc_str.split('-')[-1]}" if "-" in acc_str else f"XXXX-{acc_str[-4:]}")
+
+    ext_method = (
+        "HYBRID_OCR_AND_GEMINI_VISION"
+        if (ai_bank_used and (ocr_used or not text_pages))
+        else ("HYBRID_REGEX_AND_GEMINI_AI" if ai_bank_used else ("TESSERACT_OCR_AND_REGEX" if ocr_used else "DETERMINISTIC_REGEX_AND_PDFPLUMBER"))
+    )
 
     return {
         "bank_name": base_parsed.get("bank_name", "Commercial Bank"),
         "account_number": acc_str,
         "account_number_masked": masked_acc,
         "account_holder_name": base_parsed.get("account_holder_name", ""),
-        "extraction_method": "HYBRID_REGEX_AND_GEMINI_AI" if ai_bank_used else "DETERMINISTIC_REGEX_AND_PDFPLUMBER",
+        "extraction_method": ext_method,
+        "ocr_used": ocr_used,
+        "statement_months": month_count,
+        "opening_balance": opening_balance,
+        "closing_balance": closing_balance,
+        "net_cash_flow": net_cash_flow,
         "verified_bank_total_credits": round(total_credits, 2),
         "verified_bank_total_debits": round(total_debits, 2),
         "non_revenue_credits": non_revenue_credits,
@@ -656,11 +935,13 @@ def analyze_bank_statement_pdf(content_bytes: bytes, filename: str = "") -> Dict
         "monthly_cash_flow": monthly_totals,
         "average_bank_balance": round(avg_balance, 2),
         "inward_cheque_bounces": bounce_count,
-        "operating_cash_flow": base_parsed.get("operating_cash_flow", "POSITIVE"),
-        "cpa_opinion": base_parsed.get("cpa_opinion", "UNQUALIFIED_CLEAN"),
-        "transactions_extracted_count": len(tx_list) or len(structured_transactions),
+        "operating_cash_flow": operating_cash_flow,
+        "cpa_opinion": cpa_opinion,
+        "transactions_extracted_count": tx_count,
         "unusual_transactions": unusual_transactions[:10],
         "forensics": forensics,
+        "tampering_suspected": tampering_suspected,
+        "tampering_risk": tampering_risk,
         "document_integrity_indicators": doc_indicators,
         "document_provided": True,
         "bank_origin_authenticated": False,

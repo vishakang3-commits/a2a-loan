@@ -1002,6 +1002,13 @@ Status: Ready for Multi-Agent A2A Verification.
         const bankVerStatus = cpaArt.verification_status || (consentFailure ? "FAILED" : "DOCUMENT_CHECKED");
         const bankTamp = (cpaArt.document_integrity_indicators || []).length > 0 ? cpaArt.document_integrity_indicators.join("; ") : "None detected";
 
+        const cfVal = cpaArt.operating_cash_flow || "UNAVAILABLE";
+        const netCf = cpaArt.net_cash_flow;
+        const netCfLabel = (netCf !== null && netCf !== undefined && cfVal !== "UNAVAILABLE")
+            ? ` (Net ${netCf < 0 ? '-' : '+'}₹${Math.abs(Number(netCf)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})`
+            : "";
+        const cfColor = cfVal === "POSITIVE" ? "#16a34a" : cfVal === "NEGATIVE" ? "#dc2626" : "#d97706";
+
         if (consentFailure) {
             bankCard = `
                 <div class="check-card">
@@ -1026,9 +1033,9 @@ Status: Ready for Multi-Agent A2A Verification.
                     <div class="check-comparison">
                         <div class="compare-row"><span class="compare-label">Method / Source:</span><span class="compare-val">${cpaArt.verification_method || 'Document-Based PDF Analysis'}</span></div>
                         <div class="compare-row"><span class="compare-label">Account (Masked):</span><span class="compare-val">${bankName} (${maskedAcc})</span></div>
-                        <div class="compare-row"><span class="compare-label">Total Credits / Debits:</span><span class="compare-val">₹${bankCreditsVal.toLocaleString('en-IN')} CR / ₹${bankDebitsVal.toLocaleString('en-IN')} DR</span></div>
-                        <div class="compare-row"><span class="compare-label">Avg Monthly Credits / Bal:</span><span class="compare-val">₹${Number(avgMonthlyCred).toLocaleString('en-IN')}/mo • Bal ₹${Number(avgBalVal).toLocaleString('en-IN')}</span></div>
-                        <div class="compare-row"><span class="compare-label">Cash Flow / Bounces:</span><span class="compare-val" style="color:${cpaMismatch ? '#dc2626' : '#16a34a'};">${cpaArt.operating_cash_flow || "POSITIVE"} (${bounces} bounces, ${unusualCount} unusual tx)</span></div>
+                        <div class="compare-row"><span class="compare-label">Total Credits / Debits:</span><span class="compare-val">₹${Number(bankCreditsVal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} CR / ₹${Number(bankDebitsVal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} DR</span></div>
+                        <div class="compare-row"><span class="compare-label">Avg Monthly Credits / Bal:</span><span class="compare-val">₹${Number(avgMonthlyCred).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/mo • Bal ₹${Number(avgBalVal).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</span></div>
+                        <div class="compare-row"><span class="compare-label">Cash Flow / Bounces:</span><span class="compare-val" style="color:${cfColor};">${cfVal}${netCfLabel} (${bounces} bounces, ${unusualCount} unusual tx)</span></div>
                         <div class="compare-row"><span class="compare-label">PDF Integrity Indicators:</span><span class="compare-val" style="color:${(cpaArt.document_integrity_indicators || []).length > 0 ? '#d97706' : '#475569'};">${bankTamp}</span></div>
                     </div>
                     <p class="check-explanation">${cpaArt.authenticity_disclaimer || 'Document-based analysis only; PDF extraction cannot prove bank-origin authenticity.'}</p>

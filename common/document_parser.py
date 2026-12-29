@@ -62,14 +62,14 @@ def extract_text_from_file_bytes(content_bytes: bytes, filename: str) -> str:
         if extracted_pages:
             return "\n".join(extracted_pages)
 
+        # Avoid feeding compressed binary PDF streams as plain text; return empty if no readable text layer
         raw_str = content_bytes.decode("latin1", errors="ignore")
-        chunks = re.findall(r"\((.*?)\)", raw_str)
-        tokens = re.findall(
-            r"CNS-[A-Za-z0-9\-.:+_]+|APP-[A-Za-z0-9_-]+|UDYAM-[A-Za-z0-9-]+|"
-            r"[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]|[A-Z]{3,5}-[0-9]{6,14}",
+        readable_tokens = re.findall(
+            r"CNS-[A-Za-z0-9\-.:+_]+|APP-[A-Za-z0-9_-]+|UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}|"
+            r"[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]",
             raw_str,
         )
-        return "\n".join(chunks) + "\n" + "\n".join(tokens) + "\n" + raw_str
+        return "\n".join(readable_tokens) if readable_tokens else ""
 
     # 3. JSON
     text_utf8 = content_bytes.decode("utf-8", errors="ignore")
@@ -311,20 +311,25 @@ def parse_bank_document(text: str) -> Dict[str, Any]:
     """Parses Portal 3 (Bank Statement) dynamically from user-provided text."""
     bank_name = _extract_labeled_value(text, [r"BANK\s*NAME", r"INSTITUTION"]) or ""
     if not bank_name:
-        for known in ["HDFC Bank", "ICICI Bank", "State Bank of India", "SBI", "Axis Bank", "Kotak Mahindra Bank", "Bank of Baroda", "Punjab National Bank", "PNB", "Yes Bank", "IndusInd Bank"]:
+        for known in [
+            "City Union Bank", "HDFC Bank", "ICICI Bank", "State Bank of India", "SBI",
+            "Axis Bank", "Kotak Mahindra Bank", "Bank of Baroda", "Punjab National Bank",
+            "PNB", "Canara Bank", "Union Bank of India", "Federal Bank", "IDFC First Bank",
+            "Yes Bank", "IndusInd Bank", "South Indian Bank", "Karur Vysya Bank", "Indian Bank",
+        ]:
             if known.lower() in text.lower():
                 bank_name = known
                 break
     if not bank_name:
         bank_name = "Commercial Bank"
 
-    acc_match = re.search(r"\b([A-Z]{3,5}-[0-9]{6,14})\b", text)
+    acc_match = re.search(r"\b((?:SB|CA|OD|CC|[A-Z]{2,5})-[0-9]{6,18})\b", text)
     if acc_match:
         account_number = acc_match.group(1)
     else:
-        acc_val = _extract_labeled_value(text, [r"ACCOUNT\s*NUMBER", r"ACCOUNT\s*NO", r"A/C\s*NO"])
+        acc_val = _extract_labeled_value(text, [r"ACCOUNT\s*NO(?:\([^)]*\))?", r"ACCOUNT\s*NUMBER", r"A/C\s*NO"])
         if acc_val:
-            m_acc = re.search(r"([A-Z0-9-]{6,20})", acc_val)
+            m_acc = re.search(r"([A-Z0-9-]{6,22})", acc_val)
             account_number = m_acc.group(1) if m_acc else acc_val.split()[0]
         else:
             account_number = ""
@@ -334,6 +339,7 @@ def parse_bank_document(text: str) -> Dict[str, Any]:
             text,
             [
                 r"ACCOUNT\s*HOLDER(?:\s*NAME)?",
+                r"CUSTOMER\s*DETAILS",
                 r"CUSTOMER\s*NAME",
                 r"BUSINESS\s*NAME",
                 r"CLIENT\s*NAME",
@@ -411,13 +417,17 @@ def parse_bank_document(text: str) -> Dict[str, Any]:
         cash_flow = "NEUTRAL"
     elif "POSITIVE" in cf_raw.upper():
         cash_flow = "POSITIVE"
-    elif total_debits > total_credits > 0 or bounces >= 3:
+    elif total_credits == 0.0 and total_debits == 0.0:
+        cash_flow = "UNAVAILABLE"
+    elif total_debits > total_credits or bounces >= 3:
         cash_flow = "NEGATIVE"
     else:
         cash_flow = "POSITIVE"
 
     if any(w in opinion_raw.upper() for w in ["ADVERSE", "QUALIFIED", "DISCREPANCY", "UNAUDITED"]):
         cpa_opinion = opinion_raw.strip().upper().replace(" ", "_")
+    elif cash_flow == "UNAVAILABLE":
+        cpa_opinion = "UNVERIFIED_STATEMENT_UNREADABLE"
     elif cash_flow == "NEGATIVE" or bounces >= 3 or "FORGED" in text.upper():
         cpa_opinion = "ADVERSE_DISCREPANCY_DETECTED"
     else:

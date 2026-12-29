@@ -244,6 +244,11 @@ async def get_task(task_id: str):
         raise HTTPException(status_code=404, detail="Task not found")
     return task.model_dump()
 
+@app.get("/api/verify-gst")
+async def verify_gst_direct(gstin: str = Query(..., description="15-character Indian GSTIN")):
+    """Direct GSTIN verification endpoint using configured Sandbox GSTIN API."""
+    return await verify_gstin_via_sandbox(gstin)
+
 @app.post("/internal/integrations")
 async def update_integrations(payload: Dict[str, Any]):
     """Live runtime sync of Sandbox GSTIN credentials from Lender Portal."""

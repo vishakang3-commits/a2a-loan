@@ -16,7 +16,7 @@ import re
 from typing import Dict, Any, List, Optional
 
 import base64
-from common.external_providers import get_integration_status, apply_runtime_config
+from common.external_providers import get_integration_status, apply_runtime_config, verify_gstin_via_sandbox
 from common.document_security import (
     analyze_msme_certificate,
     analyze_bank_statement_pdf,
@@ -299,6 +299,19 @@ async def health():
 async def integrations_status():
     """Returns Stage 1/2 external API integration status (Surepass MSME, Sandbox GSTIN, Banking PDF)."""
     return get_integration_status()
+
+@app.get("/api/verify-gst")
+async def verify_gst_endpoint(gstin: str):
+    """Direct GSTIN verification endpoint (delegates to Tax Records Agent on Port 8001 with local fallback)."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            r = await client.get("http://127.0.0.1:8001/api/verify-gst", params={"gstin": gstin})
+            if r.status_code == 200:
+                return r.json()
+    except Exception:
+        pass
+    return await verify_gstin_via_sandbox(gstin)
 
 class IntegrationsConfigRequest(BaseModel):
     surepass_base_url: Optional[str] = None
