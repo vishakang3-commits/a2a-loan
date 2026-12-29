@@ -4,15 +4,17 @@ Acts as the central underwriting orchestrator and host for the Loan Officer Dash
 Coordinates LangGraph workflow over the A2A network and serves interactive UI.
 """
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi import FastAPI, HTTPException, BackgroundTasks, UploadFile, File, Form, Depends, Header
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import uvicorn
 import os
 import time
 import re
+import secrets
+from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional
 
 import base64
@@ -45,7 +47,27 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-PORT = 8000
+
+@app.middleware("http")
+async def optional_site_password_gate(request, call_next):
+    """Optional outer HTTP Basic Auth (username: admin, password: APP_PASSWORD) when APP_PASSWORD is set."""
+    app_pw = os.getenv("APP_PASSWORD", "").strip()
+    path = request.url.path
+    if app_pw and path not in ("/health", "/healthz", "/health/cluster"):
+        # Authenticated /api/* calls already present server-issued Bearer session tokens via require_auth
+        is_bearer_api = path.startswith("/api/") and path not in ("/api/login", "/api/register")
+        if not is_bearer_api:
+            expected = "Basic " + base64.b64encode(f"admin:{app_pw}".encode("utf-8")).decode("ascii")
+            given = request.headers.get("authorization", "")
+            if not secrets.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+                return Response(
+                    "Authentication required",
+                    status_code=401,
+                    headers={"WWW-Authenticate": 'Basic realm="A2A Loan Portal"'},
+                )
+    return await call_next(request)
+
+PORT = int(os.getenv("PORT", "8000"))
 STATIC_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "static")
 
 # Audit log store for officer decisions and dynamic user applications
@@ -53,6 +75,45 @@ AUDIT_LOGS: List[Dict[str, Any]] = []
 LATEST_RESULTS: Dict[str, Any] = {}
 OFFICER_DECISIONS: Dict[str, Any] = {}
 APPLICANTS_STORE: Dict[str, Dict[str, Any]] = {}
+ACTIVE_SESSIONS: Dict[str, Dict[str, Any]] = {}
+SESSION_TTL_SECONDS = 8 * 3600
+
+_ALLOWED_SUREPASS_HOSTS = {"kyc-api.surepass.io"}
+_ALLOWED_SANDBOX_HOSTS = {"test-api.sandbox.co.in", "api.sandbox.co.in"}
+
+
+def _is_runtime_config_enabled() -> bool:
+    if os.getenv("RENDER", "").strip().lower() == "true":
+        return False
+    val = os.getenv("ALLOW_RUNTIME_KEY_CONFIG", "true").strip().lower()
+    return val not in ("false", "0", "no")
+
+
+def _validate_provider_url(url: Optional[str], allowed_hosts: set, label: str) -> Optional[str]:
+    if url is None or not url.strip():
+        return None
+    cleaned = url.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in allowed_hosts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid {label}: must use HTTPS on an approved host ({', '.join(sorted(allowed_hosts))}).",
+        )
+    return cleaned
+
+
+def require_auth(authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    """Enforces authenticated officer/accountant session via Bearer token."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required. Sign in first.")
+    token = authorization[7:].strip()
+    sess = ACTIVE_SESSIONS.get(token)
+    if not sess:
+        raise HTTPException(status_code=401, detail="Invalid or expired session token.")
+    if time.time() - sess.get("created_at", 0) > SESSION_TTL_SECONDS:
+        ACTIVE_SESSIONS.pop(token, None)
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+    return sess["user"]
 
 class Verify3PortalsJson(BaseModel):
     consent_content: str = ""
@@ -100,19 +161,19 @@ class OfficerDecisionRequest(BaseModel):
 OFFICER_USERS = {
     "officer": {
         "username": "officer",
-        "password": "password123",
+        "password": os.getenv("OFFICER_PASSWORD", "password123"),
         "full_name": "Senior Underwriter Sarah Chen",
         "role": "Loan Underwriting Officer"
     },
     "accountant": {
         "username": "accountant",
-        "password": "password123",
+        "password": os.getenv("ACCOUNTANT_PASSWORD", "password123"),
         "full_name": "Senior Loan Accountant Marcus Vance",
         "role": "Loan Accountant / Auditor"
     },
     "admin": {
         "username": "admin",
-        "password": "adminpassword",
+        "password": os.getenv("ADMIN_PASSWORD", "adminpassword"),
         "full_name": "Chief Credit Officer",
         "role": "Credit Adjudication Manager"
     }
@@ -207,44 +268,30 @@ async def process_consent_letter(text: str, filename: str = "consent_letter.txt"
 
 @app.post("/api/login")
 async def login(req: LoginRequest):
-    """Authenticate loan officer, manager, or accountant session."""
+    """Authenticate registered loan officer, accountant, or credit manager."""
     u = req.username.strip().lower()
     user = OFFICER_USERS.get(u)
-    if user:
-        if user["password"] == req.password:
-            return {
-                "success": True,
-                "user": {
-                    "username": user["username"],
-                    "email": user.get("email", f"{user['username']}@bank.internal"),
-                    "full_name": user["full_name"],
-                    "role": user["role"]
-                },
-                "token": f"sess-{user['username']}-{int(time.time())}"
-            }
-        else:
-            raise HTTPException(status_code=401, detail="Incorrect password. For demo, try: password123")
-
-    # Allow custom loan officer/manager names with any password
-    if req.username.strip() and req.password.strip():
-        clean_name = req.username.strip().replace(".", " ").replace("_", " ").title()
-        is_mgr = "manager" in req.username.lower() or "mgr" in req.username.lower()
-        role = "Branch Credit Manager" if is_mgr else "Loan Underwriting Staff"
-        return {
-            "success": True,
-            "user": {
-                "username": req.username.strip(),
-                "email": f"{req.username.strip().lower()}@bank.internal",
-                "full_name": f"{clean_name}",
-                "role": role
-            },
-            "token": f"sess-{req.username.strip()}-{int(time.time())}"
+    if user and req.password and secrets.compare_digest(user["password"], req.password):
+        user_public = {
+            "username": user["username"],
+            "email": user.get("email", f"{user['username']}@bank.internal"),
+            "full_name": user["full_name"],
+            "role": user["role"],
         }
-    raise HTTPException(status_code=400, detail="Username/Email and password are required")
+        token = f"sess-{secrets.token_urlsafe(32)}"
+        ACTIVE_SESSIONS[token] = {"user": user_public, "created_at": time.time()}
+        return {"success": True, "user": user_public, "token": token}
+    raise HTTPException(status_code=401, detail="Invalid username or password.")
 
 @app.post("/api/register")
 async def register(req: RegisterRequest):
-    """Register a new bank manager or officer official account."""
+    """Public self-registration is disabled unless ALLOW_SELF_REGISTRATION=true."""
+    if os.getenv("ALLOW_SELF_REGISTRATION", "false").strip().lower() not in ("true", "1", "yes"):
+        raise HTTPException(
+            status_code=403,
+            detail="Self-registration is disabled for security. Sign in with an authorized officer account.",
+        )
+
     email_clean = req.email.strip().lower()
     if not email_clean or "@" not in email_clean:
         raise HTTPException(status_code=400, detail="A valid official bank email is required.")
@@ -254,13 +301,15 @@ async def register(req: RegisterRequest):
         raise HTTPException(status_code=400, detail="Password is required.")
 
     username = req.username.strip().lower() if req.username else email_clean.split("@")[0]
-    
+    if username in OFFICER_USERS or email_clean in OFFICER_USERS:
+        raise HTTPException(status_code=409, detail="Account already exists.")
+
     user_record = {
         "username": username,
         "email": email_clean,
         "password": req.password,
         "full_name": req.full_name.strip(),
-        "role": req.role.strip() or "Branch Credit Manager"
+        "role": "Loan Underwriting Staff"
     }
     OFFICER_USERS[username] = user_record
     OFFICER_USERS[email_clean] = user_record
@@ -274,34 +323,84 @@ async def register(req: RegisterRequest):
         "role": user_record["role"]
     })
 
+    user_public = {
+        "username": user_record["username"],
+        "email": user_record["email"],
+        "full_name": user_record["full_name"],
+        "role": user_record["role"]
+    }
+    token = f"sess-{secrets.token_urlsafe(32)}"
+    ACTIVE_SESSIONS[token] = {"user": user_public, "created_at": time.time()}
+
     return {
         "success": True,
         "message": "Account created successfully",
-        "user": {
-            "username": user_record["username"],
-            "email": user_record["email"],
-            "full_name": user_record["full_name"],
-            "role": user_record["role"]
-        },
-        "token": f"sess-{username}-{int(time.time())}"
+        "user": user_public,
+        "token": token
     }
 
 @app.post("/api/logout")
-async def logout():
-    """Clear session on server side."""
+async def logout(authorization: Optional[str] = Header(None)):
+    """Clear active server-side session token."""
+    if authorization and authorization.lower().startswith("bearer "):
+        ACTIVE_SESSIONS.pop(authorization[7:].strip(), None)
     return {"success": True, "message": "Logged out successfully"}
 
 @app.get("/health")
+@app.get("/healthz")
 async def health():
-    return {"status": "healthy", "service": "LenderUnderwritingAgent", "port": PORT}
+    return {
+        "status": "healthy",
+        "service": "LenderUnderwritingAgent",
+        "port": PORT,
+        "internal_agents": {
+            "tax_records": "http://127.0.0.1:8001/health",
+            "company_registry": "http://127.0.0.1:8002/health",
+            "accountant_banking": "http://127.0.0.1:8003/health",
+        },
+    }
+
+@app.get("/health/cluster")
+async def health_cluster():
+    """Verifies Lender + internal A2A agents (Ports 8001-8003) are all reachable."""
+    import asyncio
+    import httpx
+
+    targets = {
+        "tax_records_8001": "http://127.0.0.1:8001/health",
+        "company_registry_8002": "http://127.0.0.1:8002/health",
+        "accountant_banking_8003": "http://127.0.0.1:8003/health",
+    }
+
+    async def _probe(client: httpx.AsyncClient, name: str, url: str):
+        try:
+            r = await client.get(url)
+            return name, r.status_code == 200
+        except Exception:
+            return name, False
+
+    async with httpx.AsyncClient(timeout=2.0) as client:
+        checks = dict(await asyncio.gather(*(_probe(client, k, v) for k, v in targets.items())))
+
+    all_ok = all(checks.values())
+    return JSONResponse(
+        status_code=200 if all_ok else 503,
+        content={
+            "status": "healthy" if all_ok else "degraded",
+            "lender_port": PORT,
+            "internal_agents": checks,
+        },
+    )
 
 @app.get("/api/integrations-status")
-async def integrations_status():
-    """Returns Stage 1/2 external API integration status (Surepass MSME, Sandbox GSTIN, Banking PDF)."""
-    return get_integration_status()
+async def integrations_status(user: Dict[str, Any] = Depends(require_auth)):
+    """Returns Stage 1/2 external API integration status (masked keys, never secrets)."""
+    status = get_integration_status()
+    status["runtime_config_enabled"] = _is_runtime_config_enabled()
+    return status
 
 @app.get("/api/verify-gst")
-async def verify_gst_endpoint(gstin: str):
+async def verify_gst_endpoint(gstin: str, user: Dict[str, Any] = Depends(require_auth)):
     """Direct GSTIN verification endpoint (delegates to Tax Records Agent on Port 8001 with local fallback)."""
     import httpx
     try:
@@ -323,15 +422,29 @@ class IntegrationsConfigRequest(BaseModel):
     gemini_model: Optional[str] = None
 
 @app.post("/api/integrations-config")
-async def update_integrations_config(req: IntegrationsConfigRequest):
-    """Saves API & Gemini AI keys to .env and live-syncs Ports 8000-8003 immediately."""
+async def update_integrations_config(req: IntegrationsConfigRequest, user: Dict[str, Any] = Depends(require_auth)):
+    """Disabled in hosted/Docker mode; when enabled locally, requires Credit Manager role and allowlisted HTTPS hosts."""
+    if not _is_runtime_config_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="Runtime API key configuration is disabled in hosted mode. Configure keys via Render's Environment tab.",
+        )
+    if user.get("role") != "Credit Adjudication Manager":
+        raise HTTPException(
+            status_code=403,
+            detail="Only Credit Adjudication Manager (admin) may modify API keys at runtime.",
+        )
+
+    validated_surepass_url = _validate_provider_url(req.surepass_base_url, _ALLOWED_SUREPASS_HOSTS, "Surepass Base URL")
+    validated_sandbox_url = _validate_provider_url(req.sandbox_base_url, _ALLOWED_SANDBOX_HOSTS, "Sandbox Base URL")
+
     import httpx
     status = apply_runtime_config(
         surepass_token=req.surepass_token,
-        surepass_base_url=req.surepass_base_url,
+        surepass_base_url=validated_surepass_url,
         sandbox_api_key=req.sandbox_api_key,
         sandbox_api_secret=req.sandbox_api_secret,
-        sandbox_base_url=req.sandbox_base_url,
+        sandbox_base_url=validated_sandbox_url,
         gemini_api_key=req.gemini_api_key,
         gemini_model=req.gemini_model,
         persist_to_env_file=True,
@@ -342,6 +455,10 @@ async def update_integrations_config(req: IntegrationsConfigRequest):
         except Exception:
             pass
     payload = req.model_dump(exclude_none=True)
+    if validated_surepass_url is not None:
+        payload["surepass_base_url"] = validated_surepass_url
+    if validated_sandbox_url is not None:
+        payload["sandbox_base_url"] = validated_sandbox_url
     async with httpx.AsyncClient(timeout=3.0) as client:
         for url in [
             "http://127.0.0.1:8001/internal/integrations",
@@ -355,7 +472,7 @@ async def update_integrations_config(req: IntegrationsConfigRequest):
     return {"success": True, "status": status}
 
 @app.get("/api/applicants")
-async def get_applicants():
+async def get_applicants(user: Dict[str, Any] = Depends(require_auth)):
     """Returns evaluated borrower applications stored in the active session."""
     results = []
     for app_id, app_data in APPLICANTS_STORE.items():
@@ -370,7 +487,7 @@ async def get_applicants():
     return results
 
 @app.get("/api/applicants/{applicant_id}")
-async def get_applicant(applicant_id: str):
+async def get_applicant(applicant_id: str, user: Dict[str, Any] = Depends(require_auth)):
     app_data = APPLICANTS_STORE.get(applicant_id)
     if not app_data:
         raise HTTPException(status_code=404, detail="Applicant not found")
@@ -382,7 +499,7 @@ async def get_applicant(applicant_id: str):
     }
 
 @app.post("/api/verify/{applicant_id}")
-async def trigger_verification(applicant_id: str):
+async def trigger_verification(applicant_id: str, user: Dict[str, Any] = Depends(require_auth)):
     """Triggers verification for an existing dynamically uploaded applicant."""
     app_data = APPLICANTS_STORE.get(applicant_id)
     if not app_data:
@@ -404,19 +521,19 @@ async def trigger_verification(applicant_id: str):
     return result
 
 @app.post("/api/upload-consent")
-async def upload_consent_file(file: UploadFile = File(...), applicant_id: Optional[str] = Form(None)):
+async def upload_consent_file(file: UploadFile = File(...), applicant_id: Optional[str] = Form(None), user: Dict[str, Any] = Depends(require_auth)):
     """Receives an uploaded borrower consent letter file (.pdf, .txt, .json) and executes multi-agent verification."""
     content_bytes = await file.read()
     text = extract_text_from_file_bytes(content_bytes, file.filename or "consent_letter.txt")
     return await process_consent_letter(text, filename=file.filename or "consent_letter.txt", forced_applicant_id=applicant_id)
 
 @app.post("/api/upload-consent-json")
-async def upload_consent_json(payload: ConsentUploadJson):
+async def upload_consent_json(payload: ConsentUploadJson, user: Dict[str, Any] = Depends(require_auth)):
     """Receives consent letter text or content via JSON and executes verification."""
     return await process_consent_letter(payload.file_content, filename=payload.filename or "consent_letter.txt", forced_applicant_id=payload.applicant_id)
 
 @app.post("/api/verify-3-portals")
-async def verify_3_portals(payload: Verify3PortalsJson):
+async def verify_3_portals(payload: Verify3PortalsJson, user: Dict[str, Any] = Depends(require_auth)):
     """
     Executes 4-Step Multi-Agent Cross-Verification dynamically from user-provided documents:
     1. Consent Form (Digital Security Token & Claims)
@@ -506,7 +623,8 @@ async def upload_3_portals(
     msme_file: Optional[UploadFile] = File(None),
     bank_file: Optional[UploadFile] = File(None),
     confirmation_file: Optional[UploadFile] = File(None),
-    applicant_id: Optional[str] = Form(None)
+    applicant_id: Optional[str] = Form(None),
+    user: Dict[str, Any] = Depends(require_auth),
 ):
     """Accepts uploaded files for all 4 portals (Consent, MSME PDF/Image, Bank Statement PDF, Bank Confirmation Letter) and dispatches over A2A."""
     consent_text = ""
@@ -600,7 +718,7 @@ async def upload_3_portals(
     }
 
 @app.post("/api/verify-manual-input")
-async def verify_manual_input(req: ManualLoanInputRequest):
+async def verify_manual_input(req: ManualLoanInputRequest, user: Dict[str, Any] = Depends(require_auth)):
     """Executes multi-agent verification directly from user-entered manual inputs."""
     claimed_rev = parse_currency_amount(req.claimed_annual_revenue)
     official_gst = parse_currency_amount(req.official_gst_sales) if req.official_gst_sales not in (None, "") else 0.0
@@ -715,35 +833,37 @@ async def verify_manual_input(req: ManualLoanInputRequest):
     }
 
 @app.get("/api/agent-cards")
-async def get_agent_cards():
+async def get_agent_cards(user: Dict[str, Any] = Depends(require_auth)):
     """Discovers and returns all institution Agent Cards in the network."""
     registry = A2ADiscoveryRegistry()
     cards = await registry.discover_all()
     return {name: card.model_dump() for name, card in cards.items()}
 
 @app.get("/api/traces")
-async def get_traces():
+async def get_traces(user: Dict[str, Any] = Depends(require_auth)):
     """Returns Langfuse execution traces for the verification runs."""
     return GLOBAL_TRACER.get_recent_traces()
 
 @app.get("/api/traces/{trace_id}")
-async def get_trace_detail(trace_id: str):
+async def get_trace_detail(trace_id: str, user: Dict[str, Any] = Depends(require_auth)):
     detail = GLOBAL_TRACER.get_trace_details(trace_id)
     if not detail:
         raise HTTPException(status_code=404, detail="Trace not found")
     return detail
 
 @app.post("/api/officer-decision")
-async def submit_officer_decision(dec: OfficerDecisionRequest):
+async def submit_officer_decision(dec: OfficerDecisionRequest, user: Dict[str, Any] = Depends(require_auth)):
     """Submits the final human loan officer credit decision."""
     app_data = APPLICANTS_STORE.get(dec.applicant_id)
     business_name = dec.business_name or (app_data["business_name"] if app_data else dec.applicant_id)
+    recorded_officer = user.get("full_name") or dec.officer_name
 
     decision_record = {
         "applicant_id": dec.applicant_id,
         "business_name": business_name,
         "decision": dec.decision,
-        "officer_name": dec.officer_name,
+        "officer_name": recorded_officer,
+        "officer_username": user.get("username"),
         "notes": dec.notes,
         "timestamp": time.time()
     }
@@ -758,7 +878,7 @@ async def submit_officer_decision(dec: OfficerDecisionRequest):
     return decision_record
 
 @app.get("/api/audit-logs")
-async def get_audit_logs():
+async def get_audit_logs(user: Dict[str, Any] = Depends(require_auth)):
     return list(reversed(AUDIT_LOGS))
 
 # Serve static UI files
@@ -773,4 +893,4 @@ async def serve_index():
     return {"message": "A2A Loan Verification Network Running. UI loading..."}
 
 if __name__ == "__main__":
-    uvicorn.run("agents.lender_agent:app", host="127.0.0.1", port=PORT, log_level="info")
+    uvicorn.run("agents.lender_agent:app", host=os.getenv("HOST", "0.0.0.0"), port=PORT, log_level="info")

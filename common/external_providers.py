@@ -35,7 +35,7 @@ _PLACEHOLDER_VALUES = {
 
 
 def _clean_secret(env_name: str) -> str:
-    val = os.getenv(env_name, "").strip()
+    val = os.getenv(env_name, "").strip().strip('"').strip("'")
     if val.lower() in _PLACEHOLDER_VALUES:
         return ""
     return val
@@ -128,7 +128,7 @@ async def verify_udyam_via_surepass(udyam_number: str) -> Dict[str, Any]:
     """
     load_dotenv(override=True)
     token = _clean_secret("SUREPASS_API_TOKEN")
-    base_url = os.getenv("SUREPASS_BASE_URL", "https://kyc-api.surepass.io").strip().rstrip("/")
+    base_url = os.getenv("SUREPASS_BASE_URL", "https://kyc-api.surepass.io").strip().strip('"').strip("'").rstrip("/")
     if base_url and not base_url.startswith(("http://", "https://")):
         base_url = f"https://{base_url}"
 
@@ -273,7 +273,7 @@ async def verify_gstin_via_sandbox(gstin: str) -> Dict[str, Any]:
 
     api_key = _clean_secret("SANDBOX_API_KEY")
     api_secret = _clean_secret("SANDBOX_API_SECRET")
-    configured_base_url = os.getenv("SANDBOX_BASE_URL", "https://test-api.sandbox.co.in").strip().rstrip("/")
+    configured_base_url = os.getenv("SANDBOX_BASE_URL", "https://test-api.sandbox.co.in").strip().strip('"').strip("'").rstrip("/")
     if configured_base_url and not configured_base_url.startswith(("http://", "https://")):
         configured_base_url = f"https://{configured_base_url}"
     base_url = configured_base_url or "https://test-api.sandbox.co.in"

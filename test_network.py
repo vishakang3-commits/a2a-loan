@@ -54,12 +54,13 @@ async def run_tests():
     print("Running A2A Upgraded Document Verification & Sandbox Test Suite")
     print("=" * 72)
 
-    base_url = "http://127.0.0.1:8000"
+    lender_port = os.getenv("PORT", "8000")
+    base_url = f"http://127.0.0.1:{lender_port}"
 
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with httpx.AsyncClient(timeout=120.0) as client:
         # 1. Health check all 4 agents
         print("\n[Test 1] Health Check Across All 4 FastAPI A2A Agents...")
-        for port in [8000, 8001, 8002, 8003]:
+        for port in [int(lender_port), 8001, 8002, 8003]:
             res = await client.get(f"http://127.0.0.1:{port}/health")
             assert res.status_code == 200, f"Port {port} health failed"
             print(f"  [PASS] Port {port}: healthy")
@@ -72,6 +73,45 @@ async def run_tests():
             card = res.json()
             assert len(card.get("skills", [])) > 0
             print(f"  [PASS] {label}: {card['name']}")
+
+        # 2b. Authentication & Hosting Security Checks
+        print("\n[Test 2b] Auth Enforcement, Registration Lock & SSRF Guards...")
+        import base64 as _b64
+        app_pw = os.getenv("APP_PASSWORD", "").strip()
+        basic_hdrs = {}
+        if app_pw:
+            r_site_unauth = await client.get(f"{base_url}/")
+            assert r_site_unauth.status_code == 401, f"Expected Basic Auth 401 on / when APP_PASSWORD set, got {r_site_unauth.status_code}"
+            tok_basic = _b64.b64encode(f"admin:{app_pw}".encode("utf-8")).decode("ascii")
+            basic_hdrs = {"Authorization": f"Basic {tok_basic}"}
+            r_site_ok = await client.get(f"{base_url}/", headers=basic_hdrs)
+            assert r_site_ok.status_code == 200
+
+        for prot_path in ["/api/applicants", "/api/audit-logs", "/api/integrations-status"]:
+            r_unauth = await client.get(f"{base_url}{prot_path}")
+            assert r_unauth.status_code == 401, f"Expected 401 on {prot_path}, got {r_unauth.status_code}"
+        r_unauth_cfg = await client.post(f"{base_url}/api/integrations-config", json={"sandbox_base_url": "https://evil.example.com"})
+        assert r_unauth_cfg.status_code == 401
+
+        r_bad_login = await client.post(f"{base_url}/api/login", headers=basic_hdrs, json={"username": "random_unknown_user", "password": "any"})
+        assert r_bad_login.status_code == 401, f"Unknown login must be rejected, got {r_bad_login.status_code}"
+
+        r_reg = await client.post(f"{base_url}/api/register", headers=basic_hdrs, json={"full_name": "Evil User", "email": "evil@bank.test", "role": "Branch Credit Manager", "password": "pw"})
+        assert r_reg.status_code == 403, f"Self-registration should default disabled (403), got {r_reg.status_code}"
+
+        r_login = await client.post(
+            f"{base_url}/api/login",
+            headers=basic_hdrs,
+            json={"username": "officer", "password": os.getenv("OFFICER_PASSWORD", "password123")},
+        )
+        assert r_login.status_code == 200, f"Valid officer login failed: {r_login.text}"
+        tok = r_login.json()["token"]
+        client.headers["Authorization"] = f"Bearer {tok}"
+
+        # Non-admin (and hosted mode) must block /api/integrations-config
+        r_cfg_block = await client.post(f"{base_url}/api/integrations-config", json={"sandbox_base_url": "https://attacker.example.com"})
+        assert r_cfg_block.status_code == 403, f"Expected 403 on integrations-config, got {r_cfg_block.status_code}"
+        print("  [PASS] Protected routes require Bearer auth, open login/register blocked, and /api/integrations-config locked.")
 
         # 3. Dynamic conservative decisioning checks (zero synthetic DB reliance)
         print("\n[Test 3] Conservative Decisioning on Dynamic Cases (No Sample DB)...")
@@ -280,7 +320,7 @@ async def run_tests():
         assert r_bank_direct.json()["transactions_extracted_count"] >= 3
 
         # Missing MSME/Bank docs with missing consent -> blocked cleanly (not approved)
-        r_missing = await client.post("http://127.0.0.1:8000/api/verify-3-portals", json={"consent_content": "", "msme_content": "", "bank_content": ""})
+        r_missing = await client.post(f"{base_url}/api/verify-3-portals", json={"consent_content": "", "msme_content": "", "bank_content": ""})
         assert r_missing.status_code == 200
         d_miss = r_missing.json()["verification"]
         assert d_miss["recommendation"] in ("REJECTED", "FLAGGED_FOR_LOAN_OFFICER_REVIEW")

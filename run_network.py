@@ -21,6 +21,12 @@ if hasattr(sys.stdout, 'reconfigure'):
     except Exception:
         pass
 
+LENDER_PORT = int(os.getenv("PORT", "8000"))
+if LENDER_PORT in (8001, 8002, 8003):
+    raise RuntimeError(
+        f"Public Lender PORT={LENDER_PORT} conflicts with internal A2A agent ports (8001, 8002, 8003)."
+    )
+
 AGENTS = [
     {
         "name": "Tax Records Office Agent (GST Returns)",
@@ -42,22 +48,34 @@ AGENTS = [
     },
     {
         "name": "Lender Underwriting Agent",
-        "port": 8000,
+        "port": LENDER_PORT,
         "module": "agents.lender_agent:app",
-        "card": "http://localhost:8000/api/agent-cards"
+        "card": f"http://localhost:{LENDER_PORT}/api/agent-cards"
     }
 ]
 
 processes = []
 
-def cleanup(sig=None, frame=None):
-    print("\n[A2A Network] Shutting down multi-agent cluster...")
-    for p in processes:
+def _terminate_children():
+    for _, p in processes:
         try:
             p.terminate()
-            p.kill()
         except Exception:
             pass
+    deadline = time.time() + 3.0
+    for _, p in processes:
+        remaining = max(0.1, deadline - time.time())
+        try:
+            p.wait(timeout=remaining)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+def cleanup(sig=None, frame=None):
+    print("\n[A2A Network] Shutting down multi-agent cluster...")
+    _terminate_children()
     print("[A2A Network] All agents stopped.")
     sys.exit(0)
 
@@ -81,12 +99,12 @@ def main():
         ]
         print(f"[*] Starting {agent['name']} on port {agent['port']}...")
         p = subprocess.Popen(cmd, cwd=root_dir)
-        processes.append(p)
-        time.sleep(0.6)
+        processes.append((agent["name"], p))
+        time.sleep(0.3)
 
     print("\n[*] Waiting for all 4 agents to report healthy...")
     ready = False
-    for attempt in range(15):
+    for attempt in range(30):
         healthy_count = 0
         for agent in AGENTS:
             try:
@@ -98,7 +116,7 @@ def main():
         if healthy_count == len(AGENTS):
             ready = True
             break
-        time.sleep(0.8)
+        time.sleep(0.5)
 
     if not ready:
         print("[!] Warning: Some agents took longer to initialize. Checking status...")
@@ -106,7 +124,7 @@ def main():
     print("\n" + "=" * 75)
     print("  [SUCCESS] All 4 Independent A2A Agents are Online and Federated!")
     print("=" * 75)
-    print("  • Lender Dashboard & Console:  http://localhost:8000 (or http://127.0.0.1:8000)")
+    print(f"  • Lender Dashboard & Console:  http://localhost:{LENDER_PORT} (or http://127.0.0.1:{LENDER_PORT})")
     print("  • Tax Records Agent Card:      http://localhost:8001/.well-known/agent.json")
     print("  • Company Registry Agent Card: http://localhost:8002/.well-known/agent.json")
     print("  • Accountants' Firm Agent Card:http://localhost:8003/.well-known/agent.json")
@@ -115,6 +133,12 @@ def main():
 
     try:
         while True:
+            for agent_name, p in processes:
+                rc = p.poll()
+                if rc is not None:
+                    print(f"\n[!] Error: {agent_name} exited unexpectedly with code {rc}. Stopping cluster...")
+                    _terminate_children()
+                    sys.exit(rc or 1)
             time.sleep(1)
     except KeyboardInterrupt:
         cleanup()

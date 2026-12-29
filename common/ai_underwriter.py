@@ -57,7 +57,7 @@ _RETRYABLE_ERRORS = (
 
 def get_gemini_api_key() -> str:
     load_dotenv(override=True)
-    key = os.getenv("GEMINI_API_KEY", "").strip()
+    key = os.getenv("GEMINI_API_KEY", "").strip().strip('"').strip("'")
     if key.lower() in _GEMINI_PLACEHOLDERS:
         return ""
     return key
@@ -65,12 +65,18 @@ def get_gemini_api_key() -> str:
 
 def get_gemini_model() -> str:
     load_dotenv(override=True)
-    return os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+    return (
+        os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip().strip('"').strip("'")
+        or "gemini-3.5-flash-lite"
+    )
 
 
 def get_gemini_embed_model() -> str:
     load_dotenv(override=True)
-    return os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001").strip() or "gemini-embedding-001"
+    return (
+        os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001").strip().strip('"').strip("'")
+        or "gemini-embedding-001"
+    )
 
 
 def is_gemini_configured() -> bool:

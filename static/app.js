@@ -19,14 +19,34 @@ class LoanVerificationApp {
 
         // Always require manual login on page load; do not automatically log in
         this.currentUser = null;
+        this.authToken = null;
         try {
             localStorage.removeItem("loan_portal_user");
+            localStorage.removeItem("loan_portal_token");
         } catch (e) {}
 
         // Security CAPTCHA store
         this.captchas = { login: "", register: "" };
 
         this.init();
+    }
+
+    async authFetch(url, options = {}) {
+        const headers = { ...(options.headers || {}) };
+        if (this.authToken) {
+            headers["Authorization"] = `Bearer ${this.authToken}`;
+        }
+        const res = await fetch(url, { ...options, headers });
+        if (res.status === 401) {
+            this.currentUser = null;
+            this.authToken = null;
+            try {
+                localStorage.removeItem("loan_portal_user");
+                localStorage.removeItem("loan_portal_token");
+            } catch (e) {}
+            this.applyAuthState();
+        }
+        return res;
     }
 
     async init() {
@@ -37,9 +57,6 @@ class LoanVerificationApp {
         // Generate initial security CAPTCHAs
         this.generateCaptcha("login");
         this.generateCaptcha("register");
-
-        await this.loadAuditLogs();
-        await this.loadAgentCards();
     }
 
     bindEvents() {
@@ -313,10 +330,14 @@ class LoanVerificationApp {
                 successEl.style.display = "block";
 
                 this.currentUser = data.user;
+                this.authToken = data.token || null;
                 localStorage.setItem("loan_portal_user", JSON.stringify(data.user));
+                if (this.authToken) localStorage.setItem("loan_portal_token", this.authToken);
 
-                setTimeout(() => {
+                setTimeout(async () => {
                     this.applyAuthState();
+                    await this.loadAuditLogs();
+                    await this.loadAgentCards();
                 }, 800);
             } else {
                 errorEl.textContent = data.detail || "Registration failed. Please check your details.";
@@ -373,8 +394,12 @@ class LoanVerificationApp {
             const data = await res.json();
             if (res.ok && data.success) {
                 this.currentUser = data.user;
+                this.authToken = data.token || null;
                 localStorage.setItem("loan_portal_user", JSON.stringify(data.user));
+                if (this.authToken) localStorage.setItem("loan_portal_token", this.authToken);
                 this.applyAuthState();
+                await this.loadAuditLogs();
+                await this.loadAgentCards();
             } else {
                 errorEl.textContent = data.detail || "Invalid username or password.";
                 errorEl.style.display = "block";
@@ -398,13 +423,15 @@ class LoanVerificationApp {
 
     async handleLogout() {
         try {
-            await fetch("/api/logout", { method: "POST" });
+            await this.authFetch("/api/logout", { method: "POST" });
         } catch (e) {
             // Ignore network errors on logout
         }
 
         localStorage.removeItem("loan_portal_user");
+        localStorage.removeItem("loan_portal_token");
         this.currentUser = null;
+        this.authToken = null;
         this.applyAuthState();
         // Regenerate captchas for fresh login screen
         setTimeout(() => {
@@ -588,7 +615,7 @@ class LoanVerificationApp {
                 confirmation_valid_until: confValidUntil
             };
 
-            const res = await fetch("/api/verify-manual-input", {
+            const res = await this.authFetch("/api/verify-manual-input", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload)
@@ -639,12 +666,15 @@ class LoanVerificationApp {
             if (this.uploadedFiles.bank) formData.append("bank_file", this.uploadedFiles.bank);
             if (this.uploadedFiles.confirmation) formData.append("confirmation_file", this.uploadedFiles.confirmation);
 
-            const res = await fetch("/api/upload-4-portals", {
+            const res = await this.authFetch("/api/upload-4-portals", {
                 method: "POST",
                 body: formData
             });
 
             const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.detail || "Verification failed");
+            }
             this.currentVerification = data.verification;
             this.renderVerificationResults(data);
             await this.loadAuditLogs();
@@ -723,7 +753,7 @@ Status: Ready for Multi-Agent A2A Verification.
                 if (this.selectedApplicantId) {
                     formData.append("applicant_id", this.selectedApplicantId);
                 }
-                res = await fetch("/api/upload-consent", {
+                res = await this.authFetch("/api/upload-consent", {
                     method: "POST",
                     body: formData
                 });
@@ -734,7 +764,7 @@ Status: Ready for Multi-Agent A2A Verification.
                     applicant_id: this.selectedApplicantId
                 };
 
-                res = await fetch("/api/upload-consent-json", {
+                res = await this.authFetch("/api/upload-consent-json", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
                     body: JSON.stringify(payload)
@@ -742,6 +772,9 @@ Status: Ready for Multi-Agent A2A Verification.
             }
 
             const data = await res.json();
+            if (!res.ok) {
+                throw new Error(data.detail || "Verification failed");
+            }
             this.currentVerification = data.verification;
 
             // Render Results Downside
@@ -1224,7 +1257,7 @@ Status: Ready for Multi-Agent A2A Verification.
         btn.textContent = "Saving...";
 
         try {
-            const res = await fetch("/api/officer-decision", {
+            const res = await this.authFetch("/api/officer-decision", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload)
@@ -1247,8 +1280,10 @@ Status: Ready for Multi-Agent A2A Verification.
     }
 
     async loadAuditLogs() {
+        if (!this.authToken) return;
         try {
-            const res = await fetch("/api/audit-logs");
+            const res = await this.authFetch("/api/audit-logs");
+            if (!res.ok) return;
             const logs = await res.json();
             this.renderAuditLogs(logs);
         } catch (err) {
@@ -1302,15 +1337,22 @@ Status: Ready for Multi-Agent A2A Verification.
         if (modal) modal.style.display = "flex";
 
         try {
-            const res = await fetch("/api/integrations-status");
+            const res = await this.authFetch("/api/integrations-status");
             const st = await res.json();
+            if (!res.ok) throw new Error(st.detail || "Authentication required");
             if (summary) {
                 summary.innerHTML = `
                     <div><strong>MSME (Port 8002):</strong> ${st.msme_live_configured ? `🟢 ${st.msme_provider} (${st.surepass_token_masked})` : '⚪ Local Document Extraction Mode'}</div>
                     <div style="margin-top:4px;"><strong>GSTIN (Port 8001):</strong> ${st.gst_live_configured ? `🟢 ${st.gst_provider} (${st.sandbox_key_masked})` : '⚪ Local Document Extraction Mode'}</div>
                     <div style="margin-top:4px;"><strong>Banking (Port 8003):</strong> 🟢 ${st.banking_provider}</div>
                     <div style="margin-top:4px;"><strong>AI Model (${st.ai_model || 'gemini-3.5-flash-lite'}):</strong> ${st.ai_configured ? `🟢 ${st.ai_provider} (${st.gemini_key_masked})` : '⚪ Not Configured (Set GEMINI_API_KEY)'}</div>
+                    ${st.runtime_config_enabled === false ? '<div style="margin-top:8px;padding:6px 8px;border-radius:6px;background:#fff7ed;color:#9a3412;border:1px solid #fed7aa;font-size:0.78rem;"><strong>Hosted Security Lock:</strong> Runtime key edits are disabled. Manage keys in Render Environment Variables.</div>' : ''}
                 `;
+            }
+            const saveBtn = document.getElementById("btnSaveApiKeys");
+            if (saveBtn) {
+                saveBtn.disabled = st.runtime_config_enabled === false;
+                saveBtn.title = st.runtime_config_enabled === false ? "Disabled in hosted/Docker mode" : "";
             }
             const spUrl = document.getElementById("cfgSurepassUrl");
             const sbUrl = document.getElementById("cfgSandboxUrl");
@@ -1355,7 +1397,7 @@ Status: Ready for Multi-Agent A2A Verification.
         }
 
         try {
-            const res = await fetch("/api/integrations-config", {
+            const res = await this.authFetch("/api/integrations-config", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
@@ -1390,8 +1432,10 @@ Status: Ready for Multi-Agent A2A Verification.
     }
 
     async loadAgentCards() {
+        if (!this.authToken) return;
         try {
-            const res = await fetch("/api/agent-cards");
+            const res = await this.authFetch("/api/agent-cards");
+            if (!res.ok) return;
             const cards = await res.json();
             const row = document.getElementById("techAgentsRow");
             if (!row) return;

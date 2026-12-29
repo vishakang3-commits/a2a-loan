@@ -77,6 +77,8 @@ Configured in [`common/ai_underwriter.py`](common/ai_underwriter.py) and [`under
 
 ## Key HTTP Endpoints (Port 8000)
 - `GET /` — 4-Portal Underwriting Web Console
+- `GET /health` (and `/healthz`) — Fast public health-check endpoint for Render/Docker probes
+- `GET /health/cluster` — Deep health check verifying Lender (`$PORT`) + internal agents (`8001`–`8003`)
 - `POST /api/upload-4-portals` (alias `POST /api/upload-3-portals`) — Upload documents across all 4 portals
 - `POST /api/verify-manual-input` — Run full verification directly from manual form values
 - `GET /api/verify-gst?gstin=<GSTIN>` — Direct Sandbox.co.in GSTIN lookup
@@ -85,7 +87,7 @@ Configured in [`common/ai_underwriter.py`](common/ai_underwriter.py) and [`under
 
 ---
 
-## Setup & Running
+## Local Development Setup & Running
 
 ### 1. Install Dependencies
 ```bash
@@ -122,3 +124,46 @@ Open **[http://localhost:8000](http://localhost:8000)**.
 python test_network.py
 ```
 Covers health checks (`[Test 1]`), A2A card discovery (`[Test 2]`), conservative rule decisions (`[Test 3]`), Sandbox GSTIN + QR MSME + Bank PDF (`[Test 4]`), anomaly/tampering rejection (`[Test 5]`), missing doc/consent checks (`[Test 6]`), Portal 4 4-day confirmation window & account match (`[Test 7]`), Gemini AI analyst & guardrails (`[Test 8]`), and scanned bank PDF math, empty cashflow guard & overlay tampering detection (`[Test 9]`).
+
+---
+
+## Deploying to Render (Docker)
+
+The [`Dockerfile`](Dockerfile) runs all 4 A2A agents inside a single container via `run_network.py`:
+- **Public Web Service**: Lender Underwriting Agent & Dashboard binds automatically to `0.0.0.0:$PORT` (Render injects `PORT`, e.g., `10000`).
+- **Internal A2A Agents**: Tax/GST (`127.0.0.1:8001`), MSME Registry (`127.0.0.1:8002`), and Banking (`127.0.0.1:8003`) run internally in the same container.
+- **System Dependencies Included**: `tesseract-ocr`, `tesseract-ocr-eng`, `poppler-utils`, `libgl1`, `libglib2.0-0`, `libgomp1`.
+
+### Step-by-Step Render Setup
+1. Push your approved repository changes to GitHub (never commit `.env`).
+2. In the **Render Dashboard**, click **New +** -> **Web Service**.
+3. Connect your GitHub repository: `vishakang3-commits/a2a-loan`.
+4. Configure service settings:
+   - **Language / Runtime**: `Docker`
+   - **Branch**: `main`
+   - **Root Directory**: *(leave blank)*
+   - **Dockerfile Path**: `./Dockerfile` *(auto-detected)*
+   - **Docker Command**: *(leave blank — defaults to `python run_network.py`)*
+   - **Instance Type**: **Standard (2 GB RAM)** recommended *(4 FastAPI processes + PyMuPDF + OpenCV + Tesseract OCR can exceed 512 MB Starter memory during heavy PDF analysis)*
+   - **Health Check Path**: `/health/cluster` *(monitors Lender + all 3 internal agents on `8001`–`8003` and returns `503` if any internal agent drops; `/health` checks Lender only)*
+5. Add **Environment Variables** in Render (**Environment** tab):
+   - `GEMINI_API_KEY` — Your Google AI Studio Gemini API key *(required for AI analyst, embeddings, and Vision PDF fallback)*
+   - `GEMINI_MODEL` — `gemini-3.5-flash-lite`
+   - `SANDBOX_BASE_URL` — `https://test-api.sandbox.co.in` *(or production URL)*
+   - `SANDBOX_API_KEY` — Your Sandbox.co.in API key
+   - `SANDBOX_API_SECRET` — Your Sandbox.co.in API secret
+   - `SUREPASS_BASE_URL` — `https://kyc-api.surepass.io` *(optional)*
+   - `SUREPASS_API_TOKEN` — Your Surepass token *(optional; leave empty for local MSME doc/QR verification)*
+   - `OFFICER_PASSWORD` / `ACCOUNTANT_PASSWORD` / `ADMIN_PASSWORD` — Custom login passwords for the portal accounts *(strongly recommended for public Render URLs)*
+   - `APP_PASSWORD` — *(Optional)* Adds an extra browser HTTP Basic Auth gate across the whole site (username: `admin`, password: `APP_PASSWORD`) while keeping `/health*` open for Render probes
+   - *(Do **not** set `PORT` to `8001`, `8002`, or `8003` — let Render inject `PORT` automatically. Note: `ALLOW_RUNTIME_KEY_CONFIG=false` and `ALLOW_SELF_REGISTRATION=false` are baked into [`Dockerfile`](Dockerfile) so runtime API settings edits and open signups stay disabled on Render.)*
+6. Click **Deploy Web Service**.
+
+> **Persistence Note:** Applications, officer decisions, and audit logs are held in memory in this prototype and reset when Render restarts or redeploys the container.
+
+### Local Docker Verification
+```bash
+docker build -t a2a-loan-verification .
+docker run --rm -p 10000:10000 --env-file .env -e PORT=10000 a2a-loan-verification
+```
+Then open **[http://localhost:10000](http://localhost:10000)** and check **`http://localhost:10000/health/cluster`**.

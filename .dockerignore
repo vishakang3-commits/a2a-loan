@@ -1,0 +1,26 @@
+# Secrets & local environment files (never bake into Docker image)
+.env
+.env.*
+!.env.example
+
+# Git & IDE metadata
+.git
+.gitignore
+.vscode
+.idea
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+ENV/
+
+# Logs, OS clutter & temporary files
+*.log
+*.zip
+.DS_Store
+Thumbs.db
